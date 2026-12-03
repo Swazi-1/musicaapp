@@ -187,15 +187,21 @@ struct StatsView: View {
     }
 
     private func content(_ s: ListenStats) -> some View {
-        let byName = Dictionary(player.tracks.map { ($0.url.lastPathComponent, $0) }, uniquingKeysWith: { a, _ in a })
-        let artists = Array(s.artists.sorted { $0.value > $1.value }.prefix(5))
-        let songs = Array(s.songs.compactMap { k, v in byName[k].map { TopSong(track: $0, seconds: v, plays: s.songPlays[k] ?? 0) } }
-            .sorted { $0.plays == $1.plays ? $0.seconds > $1.seconds : $0.plays > $1.plays }
-            .prefix(5))
-        let week = (0..<7).reversed().map { i in
-            let d = Calendar.current.date(byAdding: .day, value: -i, to: .now) ?? .now
-            return DayBar(id: Calendar.current.startOfDay(for: d), minutes: (s.days[ListenStats.dayKey(d)] ?? 0) / 60)
+        var byName: [String: Track] = [:]
+        for t in player.tracks { byName[t.url.lastPathComponent] = t }
+        let artists: [(key: String, value: Double)] = Array(s.artists.sorted { $0.value > $1.value }.prefix(5))
+        var all: [TopSong] = []
+        for (k, v) in s.songs {
+            if let t = byName[k] { all.append(TopSong(track: t, seconds: v, plays: s.songPlays[k] ?? 0)) }
         }
+        all.sort { (a: TopSong, b: TopSong) -> Bool in a.plays == b.plays ? a.seconds > b.seconds : a.plays > b.plays }
+        let songs: [TopSong] = Array(all.prefix(5))
+        var week: [DayBar] = []
+        for i in stride(from: 6, through: 0, by: -1) {
+            let d = Calendar.current.date(byAdding: .day, value: -i, to: .now) ?? .now
+            week.append(DayBar(id: Calendar.current.startOfDay(for: d), minutes: (s.days[ListenStats.dayKey(d)] ?? 0) / 60))
+        }
+        let weekSeconds: Double = week.reduce(0) { $0 + $1.minutes } * 60
         // Best-loved song of an artist, for their picture.
         func cover(_ artist: String) -> URL? {
             player.tracks.filter { ($0.artist.isEmpty ? "Unknown Artist" : $0.artist) == artist }
@@ -233,7 +239,7 @@ struct StatsView: View {
                 }
                 .padding(.vertical, 6)
             } footer: {
-                Text("Daily average this week: \(Self.time(week.reduce(0) { $0 + $1.minutes } * 60 / 7))")
+                Text("Daily average this week: \(Self.time(weekSeconds / 7))")
             }
 
             if let top = artists.first {
