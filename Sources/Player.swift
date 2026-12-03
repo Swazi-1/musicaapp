@@ -173,6 +173,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var resumeAfterInterruption = false
     @ObservationIgnored private var playingSince: Date?
     @ObservationIgnored private var listenedThisSong: TimeInterval = 0
+    @ObservationIgnored private var meterLow: Float = -30
+    @ObservationIgnored private var meterHigh: Float = -10
+    @ObservationIgnored private var meterHistory: [Float] = [0, 0, 0, 0]
     @ObservationIgnored private let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "caf"]
 
@@ -422,14 +425,23 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         playingSince = (audio?.isPlaying ?? false) ? .now : nil
     }
 
-    /// 0...1 loudness for the playing badge's 4 bars (average and peak of each channel).
+    /// 0...1 levels for the playing badge's 4 bars.
+    /// The range adapts to the song (its recent loudest and quietest moments), so loud songs
+    /// still bounce instead of sitting at the top, and quiet songs still move.
     func meter() -> [Float] {
         guard let a = audio, a.isPlaying else { return [0, 0, 0, 0] }
         a.updateMeters()
-        func n(_ db: Float) -> Float { max(0, min(1, (db + 40) / 40)) }
-        let r = a.numberOfChannels > 1 ? 1 : 0
-        return [n(a.averagePower(forChannel: 0)), n(a.peakPower(forChannel: 0)),
-                n(a.peakPower(forChannel: r)), n(a.averagePower(forChannel: r))]
+        var db: Float = 0
+        for c in 0..<a.numberOfChannels { db += a.averagePower(forChannel: c) }
+        db = max(-50, db / Float(max(1, a.numberOfChannels))) // silence is -160: don't let it wreck the range
+        meterHigh = max(db, meterHigh - 0.15) // slowly forgets loud moments (~2 dB a second)
+        meterLow = min(db, meterLow + 0.3)    // and quiet ones a bit faster
+        if meterHigh - meterLow < 6 { meterLow = meterHigh - 6 }
+        let v = max(0, min(1, (db - meterLow) / (meterHigh - meterLow)))
+        meterHistory.insert(v, at: 0)
+        meterHistory.removeLast()
+        // Each bar shows a slightly different moment, so they ripple instead of moving in lockstep.
+        return [meterHistory[2], meterHistory[0], meterHistory[1], meterHistory[3]].map { 0.12 + 0.88 * $0 }
     }
 
     func toggle() { resume(!(audio?.isPlaying ?? false)) }
