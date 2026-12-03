@@ -131,6 +131,7 @@ struct LibraryView: View {
                             }
                             Toggle("Favorites Only", systemImage: "star", isOn: $favoritesOnly)
                         }
+                        .tint(.primary) // white star, like the other menus
                         .guardsTapThrough()
                     } label: {
                         Label("Sort and Filter", systemImage: favoritesOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
@@ -151,8 +152,40 @@ struct LibraryView: View {
 
 // MARK: - Listening stats
 
-private struct DayBar: Identifiable { let id: Date; let minutes: Double }
+struct DayBar: Identifiable { let id: Date; let minutes: Double }
 private struct TopSong { let track: Track; let seconds: Double; let plays: Int }
+
+/// Last 7 days, like Screen Time. The scale never goes below 10 min (or 2 hr), so the axis always shows clean round numbers.
+struct WeekChart: View {
+    let week: [DayBar]
+
+    var body: some View {
+        let most = week.map(\.minutes).max() ?? 0
+        let hours = most >= 120
+        let top = hours ? max(2, most / 60) : max(10, most)
+        Chart(week) { d in
+            BarMark(x: .value("Day", d.id, unit: .day), y: .value("Time", hours ? d.minutes / 60 : d.minutes))
+                .foregroundStyle(Color.pink.gradient)
+                .cornerRadius(4)
+        }
+        .chartYScale(domain: 0...top)
+        .chartXAxis {
+            AxisMarks(values: .stride(by: .day)) { _ in
+                AxisValueLabel(format: .dateTime.weekday(.narrow), centered: true)
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .trailing, values: .automatic(desiredCount: 3)) { v in
+                AxisGridLine()
+                AxisValueLabel { Text(Self.label(v.as(Double.self) ?? 0, hours: hours)) }
+            }
+        }
+    }
+
+    static func label(_ v: Double, hours: Bool) -> String {
+        v.formatted(.number.precision(.fractionLength(0...1))) + (hours ? "h" : "m")
+    }
+}
 
 struct StatsView: View {
     @Environment(Player.self) private var player
@@ -176,11 +209,6 @@ struct StatsView: View {
                     Button("Done", systemImage: "checkmark") { dismiss() }
                 }
             }
-            .confirmationDialog("Reset Listening Stats?", isPresented: $confirmReset, titleVisibility: .visible) {
-                Button("Reset Stats", role: .destructive) { player.resetStats() }
-            } message: {
-                Text("Your listening time, plays and top lists start over from zero.")
-            }
         }
         // Count the song that's playing right now too.
         .onAppear { player.logListening() }
@@ -194,7 +222,7 @@ struct StatsView: View {
         for (k, v) in s.songs {
             if let t = byName[k] { all.append(TopSong(track: t, seconds: v, plays: s.songPlays[k] ?? 0)) }
         }
-        all.sort { (a: TopSong, b: TopSong) -> Bool in a.plays == b.plays ? a.seconds > b.seconds : a.plays > b.plays }
+        all.sort { (a: TopSong, b: TopSong) -> Bool in a.seconds > b.seconds }
         let songs: [TopSong] = Array(all.prefix(5))
         var week: [DayBar] = []
         for i in stride(from: 6, through: 0, by: -1) {
@@ -218,24 +246,9 @@ struct StatsView: View {
                         .contentTransition(.numericText())
                     Text("Since \(s.since.formatted(date: .abbreviated, time: .omitted))")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Chart(week) { d in
-                        BarMark(x: .value("Day", d.id, unit: .day), y: .value("Minutes", d.minutes))
-                            .foregroundStyle(Color.pink.gradient)
-                            .cornerRadius(4)
-                    }
-                    .chartXAxis {
-                        AxisMarks(values: .stride(by: .day)) { _ in
-                            AxisValueLabel(format: .dateTime.weekday(.narrow), centered: true)
-                        }
-                    }
-                    .chartYAxis {
-                        AxisMarks(position: .trailing) { v in
-                            AxisGridLine()
-                            AxisValueLabel { Text("\(Int(v.as(Double.self) ?? 0))m") }
-                        }
-                    }
-                    .frame(height: 150)
-                    .padding(.top, 14)
+                    WeekChart(week: week)
+                        .frame(height: 150)
+                        .padding(.top, 14)
                 }
                 .padding(.vertical, 6)
             } footer: {
@@ -280,7 +293,7 @@ struct StatsView: View {
                             }
                             .lineLimit(1)
                             Spacer(minLength: 8)
-                            Text(e.plays == 1 ? "1 play" : "\(e.plays) plays").font(.subheadline).foregroundStyle(.secondary)
+                            Text(Self.time(e.seconds)).font(.subheadline).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -297,6 +310,12 @@ struct StatsView: View {
 
             Section {
                 Button("Reset Listening Stats", role: .destructive) { confirmReset = true }
+                    // Pops up from the button itself, not the middle of the screen.
+                    .confirmationDialog("Reset Listening Stats?", isPresented: $confirmReset, titleVisibility: .visible) {
+                        Button("Reset Stats", role: .destructive) { player.resetStats() }
+                    } message: {
+                        Text("Your listening time, plays and top lists start over from zero.")
+                    }
             }
         }
     }
@@ -304,13 +323,15 @@ struct StatsView: View {
     /// "12.4 hr" for the big number, minutes below an hour.
     static func big(_ sec: Double) -> String {
         let h = sec / 3600
-        if h < 1 { return "\(Int(sec / 60)) min" }
+        if h < 1 { return time(sec) }
         return "\(h.formatted(.number.precision(.fractionLength(h < 100 ? 1 : 0)))) hr"
     }
 
     /// "3 hr, 12 min"
     static func time(_ sec: Double) -> String {
-        Duration.seconds(sec).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated, maximumUnitCount: 2))
+        // Same rounding everywhere, and no confusing "0 min" for a few seconds.
+        if sec < 60 { return "<1 min" }
+        return Duration.seconds(sec).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated, maximumUnitCount: 2))
     }
 
     /// Days in a row with music, up to today (today not counted yet doesn't break it).
@@ -554,7 +575,7 @@ struct MiniPlayer: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            ArtworkView(url: player.current?.url, size: 34, radius: 7)
+            ArtworkView(url: player.current?.url, size: 32, radius: 8)
             VStack(alignment: .leading, spacing: 0) {
                 Text(player.current?.title ?? "").font(.subheadline.weight(.semibold))
                 if let a = player.current?.artist, !a.isEmpty {
@@ -572,8 +593,9 @@ struct MiniPlayer: View {
         .labelStyle(.iconOnly)
         .buttonStyle(.plain)
         .font(.title3)
-        .padding(.leading, 9)
-        .padding(.trailing, 8)
+        // Art sits as far from the left edge as the skip icon does from the right (the icons have ~6pt of air in their frames).
+        .padding(.leading, 13)
+        .padding(.trailing, 7)
     }
 }
 
@@ -667,23 +689,24 @@ struct NowPlayingView: View {
                 }
                 .menuOrder(.fixed)
                 .tint(.primary)
+                // Pops up from the ⋯ button, not from the middle of the cover.
+                .confirmationDialog("Sleep Timer", isPresented: $showSleep, titleVisibility: .visible) {
+                    ForEach([15, 30, 45, 60], id: \.self) { m in
+                        Button(m == 60 ? "1 Hour" : "\(m) Minutes") { player.setSleepTimer(minutes: m) }
+                    }
+                    Button("End of Song") { player.sleepAtEndOfSong() }
+                    if player.sleepActive {
+                        Button("Turn Off Timer", role: .destructive) { player.setSleepTimer(minutes: nil) }
+                    }
+                } message: {
+                    Text(player.sleepStatus ?? "The music fades out, then pauses.")
+                }
             }
         }
         .labelStyle(.iconOnly)
         .font(.title3)
         .buttonStyle(.plain)
         .animation(.snappy, value: player.sleepActive)
-        .confirmationDialog("Sleep Timer", isPresented: $showSleep, titleVisibility: .visible) {
-            ForEach([15, 30, 45, 60], id: \.self) { m in
-                Button(m == 60 ? "1 Hour" : "\(m) Minutes") { player.setSleepTimer(minutes: m) }
-            }
-            Button("End of Song") { player.sleepAtEndOfSong() }
-            if player.sleepActive {
-                Button("Turn Off Timer", role: .destructive) { player.setSleepTimer(minutes: nil) }
-            }
-        } message: {
-            Text(player.sleepStatus ?? "The music fades out, then pauses.")
-        }
     }
 
     private var transport: some View {

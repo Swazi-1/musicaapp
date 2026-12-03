@@ -418,6 +418,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     func resetStats() {
         stats = ListenStats()
         stats.save()
+        listenedThisSong = 0
         playingSince = (audio?.isPlaying ?? false) ? .now : nil
     }
 
