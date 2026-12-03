@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import ImageIO
 import MediaPlayer
 import Observation
@@ -63,10 +64,40 @@ enum Artwork {
 
     private static func key(_ url: URL, _ px: CGFloat) -> NSString { "\(url.lastPathComponent)#\(Int(px))" as NSString }
 
+    /// Small covers (list rows, mini player) are also saved as little JPEGs in Caches,
+    /// so after iOS closes the app they show on the first frame instead of loading in.
+    private static let diskMaxPx: CGFloat = 300
+    private static let diskDir: URL = {
+        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("art", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+
+    private static func diskPrefix(_ url: URL) -> String {
+        SHA256.hash(data: Data(url.lastPathComponent.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func diskURL(_ url: URL, _ px: CGFloat) -> URL {
+        diskDir.appendingPathComponent("\(diskPrefix(url))-\(Int(px))")
+    }
+
+    /// A deleted song's saved covers go too (a new song with the same file name must not show the old cover).
+    static func forget(_ url: URL) {
+        let p = diskPrefix(url)
+        let fm = FileManager.default
+        for f in (try? fm.contentsOfDirectory(atPath: diskDir.path)) ?? [] where f.hasPrefix(p) {
+            try? fm.removeItem(at: diskDir.appendingPathComponent(f))
+        }
+    }
+
     /// Instant cache check: .some(image), .some(nil) when the song has no art, nil when not loaded yet.
     static func cached(_ url: URL, px: CGFloat) -> UIImage?? {
-        guard let hit = cache.object(forKey: key(url, px)) else { return nil }
-        return .some(hit as? UIImage)
+        if let hit = cache.object(forKey: key(url, px)) { return .some(hit as? UIImage) }
+        // Saved on disk from an earlier launch: a few KB, decodes in well under a millisecond.
+        guard px <= diskMaxPx, let data = FileManager.default.contents(atPath: diskURL(url, px).path) else { return nil }
+        let img = data.isEmpty ? nil : UIImage(data: data)?.preparingForDisplay()
+        remember(img, url, px)
+        return .some(img)
     }
 
     static func load(_ url: URL, px: CGFloat) async -> UIImage? {
@@ -74,9 +105,17 @@ enum Artwork {
         let img = await decode(url, px: px)
         // A cancelled load (row scrolled away) isn't "no art": don't remember it.
         if img == nil, Task.isCancelled { return nil }
+        remember(img, url, px)
+        if px <= diskMaxPx {
+            // An empty file means "this song has no art".
+            try? (img?.jpegData(compressionQuality: 0.85) ?? Data()).write(to: diskURL(url, px), options: .atomic)
+        }
+        return img
+    }
+
+    private static func remember(_ img: UIImage?, _ url: URL, _ px: CGFloat) {
         let cost = img?.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
         cache.setObject((img as AnyObject?) ?? NSNull(), forKey: key(url, px), cost: cost)
-        return img
     }
 
     private static func decode(_ url: URL, px: CGFloat) async -> UIImage? {
@@ -203,6 +242,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
         setupRemote()
         observeSession()
+        // Show the saved song list on the very first frame, then check the folder for changes.
+        if let data = try? Data(contentsOf: libraryFile),
+           let items = try? JSONDecoder().decode([SavedTrack].self, from: data) {
+            tracks = items.map { Track(url: dir.appendingPathComponent($0.name), title: $0.title, artist: $0.artist, added: $0.added) }
+            syncAfterLibraryChange()
+            restore()
+        }
         Task {
             await reload()
             restore()
@@ -214,6 +260,19 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     nonisolated private static func audioFiles(in dir: URL) -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)) ?? [])
             .filter { exts.contains($0.pathExtension.lowercased()) }
+            // Built the same way as the saved list's URLs, so they always match.
+            .map { dir.appendingPathComponent($0.lastPathComponent) }
+    }
+
+    /// Small file in Caches with every song's tags, so launch doesn't re-read all the files.
+    private struct SavedTrack: Codable { let name, title, artist: String; let added: Date }
+    @ObservationIgnored private let libraryFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("library.json")
+
+    private func saveLibrary() {
+        let items = tracks.map { SavedTrack(name: $0.url.lastPathComponent, title: $0.title, artist: $0.artist, added: $0.added) }
+        let f = libraryFile
+        Task.detached(priority: .utility) { try? JSONEncoder().encode(items).write(to: f, options: .atomic) }
     }
 
     /// Lists the folder off the main thread and only reads tags for files it hasn't seen before.
@@ -251,6 +310,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         guard list != tracks else { return }
         tracks = list
         syncAfterLibraryChange()
+        saveLibrary()
     }
 
     nonisolated static func load(_ url: URL) async -> Track {
@@ -288,9 +348,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         if current == t { stop() }
         if anchor == t { anchor = nil }
         try? FileManager.default.removeItem(at: t.url)
+        Artwork.forget(t.url)
         tracks.removeAll { $0 == t }
         if favorites.remove(t.url.lastPathComponent) != nil { saveFavorites() }
         syncAfterLibraryChange()
+        saveLibrary()
     }
 
     /// Keeps the queue and shuffle order in step with the library, and stops if the playing file is gone.
