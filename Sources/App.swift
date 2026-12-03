@@ -119,18 +119,20 @@ struct SongList: View {
     @Environment(Player.self) private var player
     let tracks: [Track]
     let empty: EmptyKind
+    @State private var queued = 0
 
     var body: some View {
         List(tracks) { t in
             TrackRow(track: t)
                 .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 8))
                 .contextMenu { TrackActions(track: t) }
-                .swipeActions(edge: .leading) {
-                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { player.playNext(t) }
-                        .tint(.indigo)
-                    let fav = player.isFavorite(t)
-                    Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star.fill") { player.toggleFavorite(t) }
-                        .tint(.orange)
+                // Swipe right = Play Next, like Apple Music. A full swipe triggers it straight away.
+                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
+                        player.playNext(t)
+                        queued += 1
+                    }
+                        .tint(Color(red: 0.42, green: 0.47, blue: 0.96))
                 }
                 .swipeActions(edge: .trailing) {
                     Button("Delete", systemImage: "trash") { player.pendingDelete = t }
@@ -138,6 +140,7 @@ struct SongList: View {
                 }
         }
         .listStyle(.plain)
+        .sensoryFeedback(.success, trigger: queued)
         .refreshable { await player.reload() }
         .overlay {
             if tracks.isEmpty {
@@ -147,7 +150,7 @@ struct SongList: View {
                                            description: Text("Tap + to add songs from Files, or use “Open with Tunes” from AirDrop."))
                 case .favorites:
                     ContentUnavailableView("No favorites yet", systemImage: "star",
-                                           description: Text("Swipe right on a song or tap its star to add it here."))
+                                           description: Text("Tap the star in the player, or a song's ⋯ menu, to add it here."))
                 case .search:
                     ContentUnavailableView.search
                 }
