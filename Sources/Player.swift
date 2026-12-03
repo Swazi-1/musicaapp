@@ -10,21 +10,38 @@ struct Track: Identifiable, Hashable, Sendable {
     var id: URL { url }
     var title: String
     var artist: String
+    var added: Date
 }
 
-enum RepeatMode {
+enum RepeatMode: String {
     case off, all, one
     var icon: String { self == .one ? "repeat.1" : "repeat" }
 }
 
+enum SortMode: String, CaseIterable, Identifiable {
+    case title = "Title", artist = "Artist", recent = "Recently Added"
+    var id: Self { self }
+}
+
 /// Cover art: read from the file's tags, downsampled with ImageIO (never decodes the full-size image), cached in memory.
+/// Songs without art are cached too, so their tags aren't parsed again on every scroll.
 enum Artwork {
-    nonisolated(unsafe) private static let cache = NSCache<NSString, UIImage>()
+    nonisolated(unsafe) private static let cache: NSCache<NSString, AnyObject> = {
+        let c = NSCache<NSString, AnyObject>()
+        c.countLimit = 400
+        return c
+    }()
     static let defaultBackground = Color(white: 0.18)
 
     static func load(_ url: URL, px: CGFloat) async -> UIImage? {
         let key = "\(url.lastPathComponent)#\(Int(px))" as NSString
-        if let hit = cache.object(forKey: key) { return hit }
+        if let hit = cache.object(forKey: key) { return hit as? UIImage }
+        let img = await decode(url, px: px)
+        cache.setObject((img as AnyObject?) ?? NSNull(), forKey: key)
+        return img
+    }
+
+    private static func decode(_ url: URL, px: CGFloat) async -> UIImage? {
         guard let items = try? await AVURLAsset(url: url).load(.commonMetadata),
               let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first,
               let data = try? await item.load(.dataValue),
@@ -35,9 +52,7 @@ enum Artwork {
                   kCGImageSourceThumbnailMaxPixelSize: px,
               ] as CFDictionary)
         else { return nil }
-        let img = UIImage(cgImage: cg)
-        cache.setObject(img, forKey: key)
-        return img
+        return UIImage(cgImage: cg)
     }
 
     /// Big art for the player plus a background color taken from it, both made off the main thread.
@@ -97,35 +112,80 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var art: UIImage?
     private(set) var background = Artwork.defaultBackground
     private(set) var favorites = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
-    var shuffle = false
-    var repeatMode = RepeatMode.off
+    private(set) var shuffle = UserDefaults.standard.bool(forKey: "shuffle")
+    private(set) var repeatMode = RepeatMode(rawValue: UserDefaults.standard.string(forKey: "repeat") ?? "") ?? .off
+    /// Songs added with Play Next / Add to Queue. They play before the rest of the list.
+    private(set) var upNext: [Track] = []
+    private(set) var sleepEnd: Date?
+    private(set) var sleepAfterSong = false
+    /// Set by any Delete button; the confirmation dialog reads it.
+    var pendingDelete: Track?
+
+    /// The shuffled play order (only used while shuffle is on).
+    private var shuffled: [Track] = []
+    /// Where we are in the list. Queued songs play without moving it.
+    private var anchor: Track?
 
     @ObservationIgnored private var audio: AVAudioPlayer?
     @ObservationIgnored private var lockArt: MPMediaItemArtwork?
+    @ObservationIgnored private var sleepTask: Task<Void, Never>?
+    @ObservationIgnored private var reloading = false
     @ObservationIgnored private let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "caf"]
 
     var time: TimeInterval { audio?.currentTime ?? 0 }
     var duration: TimeInterval { audio?.duration ?? 0 }
+    var sleepActive: Bool { sleepEnd != nil || sleepAfterSong }
+    private var order: [Track] { shuffle ? shuffled : tracks }
+
+    /// What plays after the queue (wraps around when repeating all). Capped so huge libraries stay fast.
+    var upcoming: [Track] {
+        let o = order
+        guard let a = anchor, let i = o.firstIndex(of: a) else { return Array(o.prefix(100)) }
+        var rest = Array(o[(i + 1)...].prefix(100))
+        if repeatMode == .all, rest.count < 100 { rest += o[..<i].prefix(100 - rest.count) }
+        return rest
+    }
 
     override init() {
         super.init()
-        try? AVAudioSession.sharedInstance().setCategory(.playback)
+        // Long-form audio is Apple's setting for music apps (proper AirPlay 2 behavior).
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
         setupRemote()
-        observeInterruptions()
-        Task { await reload() }
+        observeSession()
+        Task {
+            await reload()
+            restore()
+        }
     }
 
     // MARK: Library
 
+    nonisolated private static func audioFiles(in dir: URL) -> [URL] {
+        ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)) ?? [])
+            .filter { exts.contains($0.pathExtension.lowercased()) }
+    }
+
+    /// Lists the folder off the main thread and only reads tags for files it hasn't seen before.
     func reload() async {
-        let urls = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
-            .filter { Self.exts.contains($0.pathExtension.lowercased()) }
-        let list = await withTaskGroup(of: Track.self) { group in
-            for u in urls { group.addTask { await Self.load(u) } }
-            return await group.reduce(into: [Track]()) { $0.append($1) }
+        guard !reloading else { return }
+        reloading = true
+        defer { reloading = false }
+        let d = dir
+        let urls = await Task.detached(priority: .utility) { Self.audioFiles(in: d) }.value
+        let known = Dictionary(tracks.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
+        var list = urls.compactMap { known[$0] }
+        let fresh = urls.filter { known[$0] == nil }
+        if !fresh.isEmpty {
+            list += await withTaskGroup(of: Track.self) { group in
+                for u in fresh { group.addTask { await Self.load(u) } }
+                return await group.reduce(into: [Track]()) { $0.append($1) }
+            }
         }
-        tracks = list.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        list.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        guard list != tracks else { return }
+        tracks = list
+        syncAfterLibraryChange()
     }
 
     nonisolated static func load(_ url: URL) async -> Track {
@@ -137,24 +197,47 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 if i.commonKey == .commonKeyArtist { artist = v }
             }
         }
-        return Track(url: url, title: title, artist: artist)
+        let added = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+        return Track(url: url, title: title, artist: artist, added: added)
     }
 
+    /// Copies on a background thread so big imports don't freeze the app. Skips songs already in the library.
     func importFiles(_ urls: [URL]) async {
+        let d = dir
+        await Task.detached(priority: .userInitiated) { Self.copyIn(urls, to: d) }.value
+        await reload()
+    }
+
+    nonisolated private static func copyIn(_ urls: [URL], to dir: URL) {
+        let fm = FileManager.default
         for u in urls {
             let ok = u.startAccessingSecurityScopedResource()
             defer { if ok { u.stopAccessingSecurityScopedResource() } }
             let dest = dir.appendingPathComponent(u.lastPathComponent)
-            try? FileManager.default.removeItem(at: dest)
-            try? FileManager.default.copyItem(at: u, to: dest)
+            guard u.standardizedFileURL.path != dest.standardizedFileURL.path, !fm.fileExists(atPath: dest.path) else { continue }
+            try? fm.copyItem(at: u, to: dest)
         }
-        await reload()
     }
 
     func delete(_ t: Track) {
         if current == t { stop() }
+        if anchor == t { anchor = nil }
         try? FileManager.default.removeItem(at: t.url)
         tracks.removeAll { $0 == t }
+        if favorites.remove(t.url.lastPathComponent) != nil { saveFavorites() }
+        syncAfterLibraryChange()
+    }
+
+    /// Keeps the queue and shuffle order in step with the library, and stops if the playing file is gone.
+    private func syncAfterLibraryChange() {
+        let all = Set(tracks)
+        upNext.removeAll { !all.contains($0) }
+        if shuffle {
+            let kept = shuffled.filter { all.contains($0) }
+            let keptSet = Set(kept)
+            shuffled = kept + tracks.filter { !keptSet.contains($0) }.shuffled()
+        }
+        if let c = current, !all.contains(c) { stop() }
     }
 
     func isFavorite(_ t: Track) -> Bool { favorites.contains(t.url.lastPathComponent) }
@@ -162,20 +245,57 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     func toggleFavorite(_ t: Track) {
         let k = t.url.lastPathComponent
         if favorites.remove(k) == nil { favorites.insert(k) }
-        UserDefaults.standard.set(Array(favorites), forKey: "favorites")
+        saveFavorites()
+    }
+
+    private func saveFavorites() { UserDefaults.standard.set(Array(favorites), forKey: "favorites") }
+
+    // MARK: Queue
+
+    func playNext(_ t: Track) { upNext.insert(t, at: 0) }
+    func addToQueue(_ t: Track) { upNext.append(t) }
+    func removeFromQueue(_ offsets: IndexSet) { upNext.remove(atOffsets: offsets) }
+    func moveQueue(_ from: IndexSet, _ to: Int) { upNext.move(fromOffsets: from, toOffset: to) }
+    func clearQueue() { upNext.removeAll() }
+
+    func playFromQueue(at i: Int) {
+        guard upNext.indices.contains(i) else { return }
+        let t = upNext[i]
+        upNext.removeFirst(i + 1)
+        start(t)
+    }
+
+    /// Jump to a song further down the list without reshuffling.
+    func jump(to t: Track) {
+        anchor = t
+        start(t)
     }
 
     // MARK: Playback
 
+    /// Plays a song the user picked. With shuffle on, a new shuffle order starts from it.
     func play(_ t: Track) {
-        guard let a = try? AVAudioPlayer(contentsOf: t.url) else { return }
+        anchor = t
+        if shuffle { reshuffle(first: t) }
+        start(t)
+    }
+
+    private func start(_ t: Track, autoplay: Bool = true, at position: TimeInterval = 0) {
+        guard let a = try? AVAudioPlayer(contentsOf: t.url) else {
+            isPlaying = audio?.isPlaying ?? false
+            return
+        }
         audio?.stop()
         a.delegate = self
-        try? AVAudioSession.sharedInstance().setActive(true)
-        a.play()
+        a.prepareToPlay()
+        if position > 0, position < a.duration { a.currentTime = position }
+        if autoplay {
+            try? AVAudioSession.sharedInstance().setActive(true)
+            a.play()
+        }
         audio = a
         current = t
-        isPlaying = true
+        isPlaying = a.isPlaying
         lockArt = nil
         updateNowPlaying()
         Task {
@@ -190,20 +310,31 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     func resume(_ on: Bool) {
         guard let a = audio else {
-            if on, let f = tracks.first { play(f) }
+            if on, let f = shuffle ? tracks.randomElement() : tracks.first { play(f) }
             return
         }
-        if on { a.play() } else { a.pause() }
+        if on {
+            try? AVAudioSession.sharedInstance().setActive(true)
+            a.play()
+        } else {
+            a.pause()
+            saveState()
+        }
         isPlaying = a.isPlaying
         updateNowPlaying()
     }
 
     func toggle() { resume(!(audio?.isPlaying ?? false)) }
 
-    func next() { step(1) }
+    func next() {
+        if !upNext.isEmpty { start(upNext.removeFirst()); return }
+        step(1)
+    }
 
     func prev() {
-        if let a = audio, a.currentTime > 3 { seek(0); return }
+        if time > 3 { seek(0); return }
+        // Coming back from a queued song returns to the song the list was on.
+        if let a = anchor, current != a { start(a); return }
         step(-1)
     }
 
@@ -212,8 +343,15 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         updateNowPlaying()
     }
 
+    func toggleShuffle() {
+        shuffle.toggle()
+        UserDefaults.standard.set(shuffle, forKey: "shuffle")
+        if shuffle { reshuffle(first: anchor ?? current) }
+    }
+
     func cycleRepeat() {
         repeatMode = switch repeatMode { case .off: .all; case .all: .one; case .one: .off }
+        UserDefaults.standard.set(repeatMode.rawValue, forKey: "repeat")
     }
 
     func stop() {
@@ -224,19 +362,34 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         art = nil
         background = Artwork.defaultBackground
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        saveState()
+    }
+
+    private func reshuffle(first: Track?) {
+        var s = tracks.shuffled()
+        if let f = first, let i = s.firstIndex(of: f) { s.swapAt(0, i) }
+        shuffled = s
     }
 
     private func step(_ d: Int) {
-        guard !tracks.isEmpty else { return }
-        if shuffle, let r = tracks.randomElement() { play(r); return }
-        let i = current.flatMap { tracks.firstIndex(of: $0) } ?? -d
-        play(tracks[((i + d) % tracks.count + tracks.count) % tracks.count])
+        let o = order
+        guard !o.isEmpty else { return }
+        let i = anchor.flatMap { o.firstIndex(of: $0) } ?? (d > 0 ? -1 : 0)
+        let t = o[((i + d) % o.count + o.count) % o.count]
+        anchor = t
+        start(t)
     }
 
     private func finished() {
         guard let t = current else { return }
-        if repeatMode == .one { play(t); return }
-        if repeatMode == .off, !shuffle, tracks.last == t {
+        if sleepAfterSong {
+            sleepAfterSong = false
+            isPlaying = false
+            updateNowPlaying()
+            return
+        }
+        if repeatMode == .one { start(t); return }
+        if upNext.isEmpty, repeatMode == .off, anchor == order.last {
             isPlaying = false
             updateNowPlaying()
             return
@@ -246,6 +399,54 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor in self.finished() }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        Task { @MainActor in self.next() }
+    }
+
+    // MARK: Sleep timer
+
+    /// Fades out over the last 6 seconds, then pauses. nil turns the timer off.
+    func setSleepTimer(minutes: Int?) {
+        sleepTask?.cancel()
+        sleepTask = nil
+        sleepAfterSong = false
+        sleepEnd = nil
+        audio?.volume = 1
+        guard let m = minutes else { return }
+        let total = Double(m * 60)
+        sleepEnd = .now.addingTimeInterval(total)
+        sleepTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(total - 6))
+            guard !Task.isCancelled else { return }
+            self?.audio?.setVolume(0, fadeDuration: 6)
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled, let self else { return }
+            self.resume(false)
+            self.audio?.volume = 1
+            self.sleepEnd = nil
+        }
+    }
+
+    func sleepAtEndOfSong() {
+        setSleepTimer(minutes: nil)
+        sleepAfterSong = true
+    }
+
+    // MARK: Remember the last song between launches
+
+    func saveState() {
+        let d = UserDefaults.standard
+        d.set(current?.url.lastPathComponent, forKey: "lastSong")
+        d.set(time, forKey: "lastTime")
+    }
+
+    private func restore() {
+        guard current == nil, let name = UserDefaults.standard.string(forKey: "lastSong"),
+              let t = tracks.first(where: { $0.url.lastPathComponent == name }) else { return }
+        anchor = t
+        start(t, autoplay: false, at: UserDefaults.standard.double(forKey: "lastTime"))
     }
 
     // MARK: Lock screen / Control Center
@@ -258,6 +459,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             MPMediaItemPropertyPlaybackDuration: a.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: a.currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: a.isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         if let lockArt { info[MPMediaItemPropertyArtwork] = lockArt }
@@ -278,14 +480,28 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
     }
 
-    private func observeInterruptions() {
-        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+    private func observeSession() {
+        let nc = NotificationCenter.default
+        // Calls, alarms, Siri: show paused, and pick back up if iOS says we should.
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             let began = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue
             let opts = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let shouldResume = opts & AVAudioSession.InterruptionOptions.shouldResume.rawValue != 0
             Task { @MainActor in
-                if began { self?.isPlaying = false } else if shouldResume { self?.resume(true) }
+                guard let self else { return }
+                if began {
+                    self.isPlaying = false
+                    self.updateNowPlaying()
+                } else if shouldResume {
+                    self.resume(true)
+                }
             }
+        }
+        // Headphones unplugged or Bluetooth disconnected: pause instead of blasting the speaker.
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
+            let reason = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            Task { @MainActor in self?.resume(false) }
         }
     }
 }

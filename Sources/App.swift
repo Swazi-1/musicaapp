@@ -12,28 +12,19 @@ struct MusicPlayerApp: App {
     }
 }
 
+/// Reads as little player state as possible, so playing/pausing doesn't redraw the whole app.
 struct RootView: View {
     @Environment(Player.self) private var player
+    @Environment(\.scenePhase) private var phase
     @State private var showNow = false
-    @State private var query = ""
-
-    private var results: [Track] {
-        query.isEmpty ? player.tracks : player.tracks.filter {
-            $0.title.localizedCaseInsensitiveContains(query) || $0.artist.localizedCaseInsensitiveContains(query)
-        }
-    }
 
     var body: some View {
         TabView {
             Tab("Songs", systemImage: "music.note.list") {
-                NavigationStack { SongsView(tracks: player.tracks, canImport: true).navigationTitle("Songs") }
+                NavigationStack { LibraryView() }
             }
             Tab(role: .search) {
-                NavigationStack {
-                    SongsView(tracks: results, canImport: false)
-                        .navigationTitle("Search")
-                        .searchable(text: $query, prompt: "Songs, artists")
-                }
+                NavigationStack { SearchView() }
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
@@ -43,49 +34,124 @@ struct RootView: View {
                 .onTapGesture { showNow = true }
         }
         .sheet(isPresented: $showNow) { NowPlayingView() }
+        .modifier(DeleteConfirm(active: !showNow))
+        // "Open with Tunes" from Files, AirDrop or the share sheet.
+        .onOpenURL { url in Task { await player.importFiles([url]) } }
+        .onChange(of: phase) { _, p in
+            // Pick up songs dropped into the app's folder from Files or a computer.
+            if p == .active { Task { await player.reload() } }
+            if p == .background { player.saveState() }
+        }
     }
 }
 
-struct SongsView: View {
+// MARK: - Library
+
+struct LibraryView: View {
     @Environment(Player.self) private var player
-    let tracks: [Track]
-    let canImport: Bool
+    @AppStorage("sort") private var sort = SortMode.title
+    @AppStorage("favoritesOnly") private var favoritesOnly = false
     @State private var importing = false
 
-    var body: some View {
-        List {
-            ForEach(tracks) { t in
-                let fav = player.isFavorite(t)
-                TrackRow(track: t, active: player.current == t, playing: player.isPlaying, favorite: fav)
-                    .contentShape(.rect)
-                    .onTapGesture { player.play(t) }
-                    .contextMenu { TrackActions(track: t) }
-                    .swipeActions(edge: .leading) {
-                        Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star.fill") { player.toggleFavorite(t) }
-                            .tint(.orange)
-                    }
-                    .listRowSeparator(.hidden)
+    private var songs: [Track] {
+        var list = favoritesOnly ? player.tracks.filter { player.isFavorite($0) } : player.tracks
+        switch sort {
+        case .title:
+            break // the library is already sorted by title
+        case .artist:
+            list.sort {
+                let c = $0.artist.localizedStandardCompare($1.artist)
+                return c == .orderedSame ? $0.title.localizedStandardCompare($1.title) == .orderedAscending : c == .orderedAscending
             }
-            .onDelete { idx in idx.map { tracks[$0] }.forEach(player.delete) }
+        case .recent:
+            list.sort { $0.added > $1.added }
+        }
+        return list
+    }
+
+    var body: some View {
+        let list = songs
+        SongList(tracks: list, empty: player.tracks.isEmpty ? .library : .favorites)
+            .navigationTitle("Songs")
+            .navigationSubtitle(list.count == 1 ? "1 song" : "\(list.count) songs")
+            .toolbar {
+                ToolbarItem {
+                    Menu {
+                        Picker("Sort By", selection: $sort) {
+                            ForEach(SortMode.allCases) { Text($0.rawValue).tag($0) }
+                        }
+                        Toggle("Favorites Only", systemImage: "star", isOn: $favoritesOnly)
+                    } label: {
+                        Label("Sort and Filter", systemImage: favoritesOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                    }
+                    .menuOrder(.fixed)
+                }
+                ToolbarSpacer(.fixed)
+                ToolbarItem {
+                    Button("Add Songs", systemImage: "plus") { importing = true }
+                }
+            }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { r in
+                if case .success(let urls) = r { Task { await player.importFiles(urls) } }
+            }
+    }
+}
+
+struct SearchView: View {
+    @Environment(Player.self) private var player
+    @State private var query = ""
+
+    var body: some View {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        // localizedStandardContains ignores case and accents, like the system search.
+        let results = q.isEmpty ? player.tracks : player.tracks.filter {
+            $0.title.localizedStandardContains(q) || $0.artist.localizedStandardContains(q)
+        }
+        SongList(tracks: results, empty: player.tracks.isEmpty ? .library : .search)
+            .navigationTitle("Search")
+            .searchable(text: $query, prompt: "Songs, artists")
+    }
+}
+
+enum EmptyKind { case library, favorites, search }
+
+struct SongList: View {
+    @Environment(Player.self) private var player
+    let tracks: [Track]
+    let empty: EmptyKind
+
+    var body: some View {
+        List(tracks) { t in
+            TrackRow(track: t)
+                .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 8))
+                .contextMenu { TrackActions(track: t) }
+                .swipeActions(edge: .leading) {
+                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { player.playNext(t) }
+                        .tint(.indigo)
+                    let fav = player.isFavorite(t)
+                    Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star.fill") { player.toggleFavorite(t) }
+                        .tint(.orange)
+                }
+                .swipeActions(edge: .trailing) {
+                    Button("Delete", systemImage: "trash") { player.pendingDelete = t }
+                        .tint(.red)
+                }
         }
         .listStyle(.plain)
         .refreshable { await player.reload() }
         .overlay {
             if tracks.isEmpty {
-                if canImport {
-                    ContentUnavailableView("No music yet", systemImage: "music.note", description: Text("Tap + to add songs from Files."))
-                } else {
+                switch empty {
+                case .library:
+                    ContentUnavailableView("No music yet", systemImage: "music.note",
+                                           description: Text("Tap + to add songs from Files, or use “Open with Tunes” from AirDrop."))
+                case .favorites:
+                    ContentUnavailableView("No favorites yet", systemImage: "star",
+                                           description: Text("Swipe right on a song or tap its star to add it here."))
+                case .search:
                     ContentUnavailableView.search
                 }
             }
-        }
-        .toolbar {
-            if canImport {
-                Button("Add Songs", systemImage: "plus") { importing = true }
-            }
-        }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { r in
-            if case .success(let urls) = r { Task { await player.importFiles(urls) } }
         }
     }
 }
@@ -97,48 +163,97 @@ struct TrackActions: View {
 
     var body: some View {
         let fav = player.isFavorite(track)
-        Button("Play", systemImage: "play") { player.play(track) }
-        Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star") { player.toggleFavorite(track) }
-        ShareLink(item: track.url) { Label("Share Song", systemImage: "square.and.arrow.up") }
-        Divider()
-        Button("Delete from Library", systemImage: "trash", role: .destructive) { player.delete(track) }
+        Section {
+            Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { player.playNext(track) }
+            Button("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") { player.addToQueue(track) }
+        }
+        Section {
+            Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star") { player.toggleFavorite(track) }
+            ShareLink(item: track.url) { Label("Share Song", systemImage: "square.and.arrow.up") }
+        }
+        Section {
+            Button("Delete from Library", systemImage: "trash", role: .destructive) { player.pendingDelete = track }
+        }
     }
 }
 
+/// Every Delete goes through here, because it removes the file for good.
+struct DeleteConfirm: ViewModifier {
+    @Environment(Player.self) private var player
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            "Delete from Library?",
+            isPresented: Binding(get: { active && player.pendingDelete != nil },
+                                 set: { if !$0 { player.pendingDelete = nil } }),
+            titleVisibility: .visible,
+            presenting: player.pendingDelete
+        ) { t in
+            Button("Delete Song", role: .destructive) { player.delete(t) }
+        } message: { t in
+            Text("“\(t.title)” will be removed from this iPhone.")
+        }
+    }
+}
+
+/// Reads its own player state: only the playing row redraws on play/pause.
 struct TrackRow: View {
-    let track: Track, active: Bool, playing: Bool, favorite: Bool
+    @Environment(Player.self) private var player
+    let track: Track
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 6) {
             Image(systemName: "star.fill")
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
-                .opacity(favorite ? 1 : 0)
-                .frame(width: 10)
-            ArtworkView(url: track.url, size: 50, radius: 6)
-                .overlay {
-                    if active {
-                        RoundedRectangle(cornerRadius: 6).fill(.black.opacity(0.35))
-                        Image(systemName: "waveform")
-                            .symbolEffect(.variableColor.iterative, isActive: playing)
-                            .foregroundStyle(.white)
+                .opacity(player.isFavorite(track) ? 1 : 0)
+                .frame(width: 12)
+            Button { player.play(track) } label: {
+                HStack(spacing: 12) {
+                    ArtworkView(url: track.url, size: 50, radius: 6)
+                        .overlay { if player.current == track { PlayingBadge() } }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.title).foregroundStyle(.primary)
+                        if !track.artist.isEmpty { Text(track.artist).font(.subheadline).foregroundStyle(.secondary) }
                     }
+                    .lineLimit(1)
+                    Spacer(minLength: 0)
                 }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                if !track.artist.isEmpty { Text(track.artist).font(.subheadline).foregroundStyle(.secondary) }
+                .contentShape(.rect)
             }
-            .lineLimit(1)
-            Spacer(minLength: 0)
+            .buttonStyle(RowPressStyle())
             Menu {
                 TrackActions(track: track)
             } label: {
                 Image(systemName: "ellipsis")
-                    .foregroundStyle(.secondary)
-                    .frame(width: 36, height: 44)
+                    .foregroundStyle(Color.primary)
+                    .frame(width: 40, height: 44)
                     .contentShape(.rect)
             }
+            .menuOrder(.fixed)
+            .tint(.primary)
         }
+    }
+}
+
+struct PlayingBadge: View {
+    @Environment(Player.self) private var player
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+            Image(systemName: "waveform")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(.white)
+                .symbolEffect(.variableColor.iterative.dimInactiveLayers, isActive: player.isPlaying)
+        }
+        .clipShape(.rect(cornerRadius: 6))
+    }
+}
+
+struct RowPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.55 : 1)
     }
 }
 
@@ -208,6 +323,7 @@ struct MiniPlayer: View {
 struct NowPlayingView: View {
     @Environment(Player.self) private var player
     @Environment(\.dismiss) private var dismiss
+    @State private var showQueue = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -229,6 +345,8 @@ struct NowPlayingView: View {
                            startPoint: .top, endPoint: .bottom)
                 .animation(.easeInOut(duration: 0.6), value: player.background)
         }
+        .sheet(isPresented: $showQueue) { QueueView() }
+        .modifier(DeleteConfirm(active: !showQueue))
         .onChange(of: player.current) { _, now in
             if now == nil { dismiss() }
         }
@@ -271,6 +389,7 @@ struct NowPlayingView: View {
                         .frame(width: 32, height: 32)
                         .background(.white.opacity(0.14), in: .circle)
                 }
+                .menuOrder(.fixed)
             }
         }
         .labelStyle(.iconOnly)
@@ -293,13 +412,110 @@ struct NowPlayingView: View {
     }
 
     private var bottomRow: some View {
-        HStack {
-            ToggleIcon(systemImage: "shuffle", on: player.shuffle) { player.shuffle.toggle() }
+        HStack(spacing: 0) {
+            ToggleIcon(systemImage: "shuffle", on: player.shuffle) { player.toggleShuffle() }
+                .frame(maxWidth: .infinity)
+            SleepMenu()
                 .frame(maxWidth: .infinity)
             RoutePicker().frame(width: 44, height: 44).frame(maxWidth: .infinity)
+            ToggleIcon(systemImage: "list.bullet", on: false) { showQueue = true }
+                .frame(maxWidth: .infinity)
             ToggleIcon(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) { player.cycleRepeat() }
                 .frame(maxWidth: .infinity)
         }
+    }
+}
+
+/// Up Next: songs you queued, then the rest of the list in play order.
+struct QueueView: View {
+    @Environment(Player.self) private var player
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let c = player.current {
+                    Section("Now Playing") { QueueRow(track: c) }
+                }
+                if !player.upNext.isEmpty {
+                    Section {
+                        ForEach(Array(player.upNext.enumerated()), id: \.offset) { i, t in
+                            Button { player.playFromQueue(at: i) } label: { QueueRow(track: t) }
+                        }
+                        .onDelete { player.removeFromQueue($0) }
+                        .onMove { player.moveQueue($0, $1) }
+                    } header: {
+                        HStack {
+                            Text("Playing Next")
+                            Spacer()
+                            Button("Clear") { player.clearQueue() }.font(.subheadline)
+                        }
+                    }
+                }
+                Section(player.shuffle ? "Up Next · Shuffled" : "Up Next") {
+                    ForEach(player.upcoming) { t in
+                        Button { player.jump(to: t) } label: { QueueRow(track: t) }
+                    }
+                }
+            }
+            .listStyle(.plain)
+            .tint(.primary)
+            .navigationTitle("Queue")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Shuffle", systemImage: "shuffle") { player.toggleShuffle() }
+                        .tint(player.shuffle ? .pink : .primary)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", systemImage: "checkmark") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+struct QueueRow: View {
+    let track: Track
+    var body: some View {
+        HStack(spacing: 12) {
+            ArtworkView(url: track.url, size: 40, radius: 5)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(track.title).foregroundStyle(.primary)
+                if !track.artist.isEmpty { Text(track.artist).font(.subheadline).foregroundStyle(.secondary) }
+            }
+            .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .contentShape(.rect)
+    }
+}
+
+/// Sleep timer: pick a time or "end of song". The music fades out, then pauses.
+struct SleepMenu: View {
+    @Environment(Player.self) private var player
+
+    var body: some View {
+        Menu {
+            Section(status) {
+                if player.sleepActive {
+                    Button("Turn Off Timer", systemImage: "xmark") { player.setSleepTimer(minutes: nil) }
+                }
+                ForEach([15, 30, 45, 60], id: \.self) { m in
+                    Button(m == 60 ? "1 Hour" : "\(m) Minutes") { player.setSleepTimer(minutes: m) }
+                }
+                Button("End of Song") { player.sleepAtEndOfSong() }
+            }
+        } label: {
+            IconCircle(systemImage: player.sleepActive ? "moon.zzz.fill" : "moon.zzz", on: player.sleepActive)
+        }
+        .menuOrder(.fixed)
+    }
+
+    private var status: String {
+        if let end = player.sleepEnd { return "Stops at \(end.formatted(date: .omitted, time: .shortened))" }
+        return player.sleepAfterSong ? "Stops after this song" : "Sleep Timer"
     }
 }
 
@@ -388,7 +604,13 @@ struct VolumeBar: View {
         }
         .font(.caption)
         .foregroundStyle(.white.opacity(0.55))
-        .background { HiddenVolumeView(host: host).frame(width: 1, height: 1).opacity(0.01) }
+        .background {
+            HiddenVolumeView(host: host)
+                .frame(width: 1, height: 1)
+                .clipped()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
         .onReceive(AVAudioSession.sharedInstance().publisher(for: \.outputVolume)) { volume = Double($0) }
     }
 }
@@ -404,29 +626,37 @@ struct HiddenVolumeView: UIViewRepresentable {
     let host: VolumeHost
     func makeUIView(context: Context) -> MPVolumeView {
         let v = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        v.alpha = 0.0001 // effectively invisible, but still counts as on screen
+        v.clipsToBounds = true
+        v.isUserInteractionEnabled = false
         host.view = v
         return v
     }
     func updateUIView(_ v: MPVolumeView, context: Context) {}
 }
 
-/// Shuffle / repeat: dim when off, white with a full-size soft circle when on. No flicker on tap.
+/// Round icon: dim when off, white with a soft full-size circle when on.
+struct IconCircle: View {
+    let systemImage: String
+    let on: Bool
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.title3.weight(.semibold))
+            .foregroundStyle(.white.opacity(on ? 1 : 0.5))
+            .frame(width: 44, height: 44)
+            .background(.white.opacity(on ? 0.2 : 0), in: .circle)
+            .contentShape(.circle)
+            .animation(.snappy(duration: 0.2), value: on)
+    }
+}
+
 struct ToggleIcon: View {
     let systemImage: String
     let on: Bool
     let action: () -> Void
-
     var body: some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(.white.opacity(on ? 1 : 0.5))
-                .frame(width: 44, height: 44)
-                .background(.white.opacity(on ? 0.2 : 0), in: .circle)
-                .contentShape(.circle)
-        }
-        .buttonStyle(ScaleStyle())
-        .animation(.snappy(duration: 0.2), value: on)
+        Button(action: action) { IconCircle(systemImage: systemImage, on: on) }
+            .buttonStyle(ScaleStyle())
     }
 }
 
