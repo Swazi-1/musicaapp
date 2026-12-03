@@ -388,7 +388,13 @@ struct SongList: View {
         }
         .listStyle(.plain)
         .sensoryFeedback(.success, trigger: queued)
-        .refreshable { await player.reload() }
+        .refreshable {
+            // A refresh that ends instantly makes the title and list jump while your finger is still pulling.
+            // Keep the spinner up for a moment, like Apple's apps do.
+            let start = ContinuousClock.now
+            await player.reload()
+            try? await Task.sleep(until: start + .seconds(1), clock: .continuous)
+        }
     }
 
     @ViewBuilder private var emptyView: some View {
