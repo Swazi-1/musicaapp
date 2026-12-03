@@ -23,6 +23,33 @@ enum SortMode: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+/// Lifetime listening, saved on the phone. Songs are keyed by file name so they survive reloads.
+struct ListenStats: Codable {
+    var since = Date.now
+    var seconds: Double = 0
+    var plays = 0
+    var artists: [String: Double] = [:]
+    var songs: [String: Double] = [:]
+    var songPlays: [String: Int] = [:]
+    /// Seconds per calendar day ("2026-12-4"), for the week chart and the streak.
+    var days: [String: Double] = [:]
+
+    static func dayKey(_ d: Date) -> String {
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: d)
+        return "\(c.year ?? 0)-\(c.month ?? 0)-\(c.day ?? 0)"
+    }
+
+    static func load() -> ListenStats {
+        guard let d = UserDefaults.standard.data(forKey: "stats"),
+              let s = try? JSONDecoder().decode(ListenStats.self, from: d) else { return ListenStats() }
+        return s
+    }
+
+    func save() {
+        if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: "stats") }
+    }
+}
+
 /// Cover art: read from the file's tags, downsampled with ImageIO (never decodes the full-size image), cached in memory.
 /// Songs without art are cached too, so their tags aren't parsed again on every scroll.
 enum Artwork {
@@ -131,6 +158,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var sleepAfterSong = false
     /// Set by any Delete button; the confirmation dialog reads it.
     var pendingDelete: Track?
+    private(set) var stats = ListenStats.load()
 
     /// The shuffled play order (only used while shuffle is on).
     private var shuffled: [Track] = []
@@ -143,6 +171,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var reloading = false
     @ObservationIgnored private var reloadAgain = false
     @ObservationIgnored private var resumeAfterInterruption = false
+    @ObservationIgnored private var playingSince: Date?
+    @ObservationIgnored private var listenedThisSong: TimeInterval = 0
     @ObservationIgnored private let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "caf"]
 
@@ -317,6 +347,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             isPlaying = audio?.isPlaying ?? false
             return
         }
+        logListening()
+        listenedThisSong = 0
         audio?.stop()
         a.delegate = self
         a.isMeteringEnabled = true
@@ -329,6 +361,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         audio = a
         current = t
         isPlaying = a.isPlaying
+        playingSince = a.isPlaying ? .now : nil
         lockArt = nil
         updateNowPlaying()
         Task {
@@ -354,7 +387,38 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             saveState()
         }
         isPlaying = a.isPlaying
+        logListening()
         updateNowPlaying()
+    }
+
+    /// Adds the time played since the last check to the stats, then starts a new stretch if still playing.
+    /// Runs on every play/pause/song change, so it costs nothing while music plays.
+    func logListening() {
+        let now = Date.now
+        if let since = playingSince, let t = current {
+            let d = min(now.timeIntervalSince(since), 6 * 3600)
+            if d >= 1 {
+                let song = t.url.lastPathComponent
+                stats.seconds += d
+                stats.artists[t.artist.isEmpty ? "Unknown Artist" : t.artist, default: 0] += d
+                stats.songs[song, default: 0] += d
+                stats.days[ListenStats.dayKey(since), default: 0] += d
+                // A "play" = 30 seconds of the same song, like streaming services count it.
+                if listenedThisSong < 30, listenedThisSong + d >= 30 {
+                    stats.plays += 1
+                    stats.songPlays[song, default: 0] += 1
+                }
+                listenedThisSong += d
+                stats.save()
+            }
+        }
+        playingSince = (audio?.isPlaying ?? false) ? now : nil
+    }
+
+    func resetStats() {
+        stats = ListenStats()
+        stats.save()
+        playingSince = (audio?.isPlaying ?? false) ? .now : nil
     }
 
     /// 0...1 loudness for the playing badge's 4 bars (average and peak of each channel).
@@ -398,6 +462,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     func stop() {
+        logListening()
+        playingSince = nil
         audio?.stop()
         audio = nil
         current = nil
@@ -425,6 +491,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func finished() {
         guard let t = current else { return }
+        logListening()
         if sleepAfterSong {
             sleepAfterSong = false
             isPlaying = false
@@ -483,6 +550,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     // MARK: Remember the last song between launches
 
     func saveState() {
+        logListening()
         let d = UserDefaults.standard
         d.set(current?.url.lastPathComponent, forKey: "lastSong")
         d.set(time, forKey: "lastTime")
@@ -538,6 +606,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 if began {
                     self.resumeAfterInterruption = self.isPlaying
                     self.isPlaying = false
+                    self.logListening()
                     self.updateNowPlaying()
                 } else if shouldResume, self.resumeAfterInterruption {
                     self.resumeAfterInterruption = false

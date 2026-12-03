@@ -1,4 +1,5 @@
-import AVKit
+import AVFoundation
+import Charts
 import Combine
 import MediaPlayer
 import SwiftUI
@@ -20,20 +21,26 @@ struct RootView: View {
     @State private var showNow = false
 
     var body: some View {
-        NavigationStack { LibraryView() }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if player.current != nil {
-                    MiniPlayer()
-                        .frame(height: 58)
-                        .contentShape(.capsule)
-                        .onTapGesture { if !MenuGuard.swallowTap() { showNow = true } }
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 2)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+        let playing = player.current != nil
+        NavigationStack {
+            LibraryView()
+                // A real bar (not an overlay), like Apple Music: songs blur out behind it under a thin line.
+                .safeAreaBar(edge: .bottom, spacing: 0) {
+                    if playing {
+                        MiniPlayer()
+                            .frame(height: 52)
+                            .contentShape(.capsule)
+                            .onTapGesture { if !MenuGuard.swallowTap() { showNow = true } }
+                            .glassEffect(.regular.interactive(), in: .capsule)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 8)
+                            .padding(.bottom, 2)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
-            }
-            .animation(.snappy, value: player.current == nil)
+                .scrollEdgeEffectStyle(playing ? .hard : .soft, for: .bottom)
+        }
+        .animation(.snappy, value: playing)
             .sheet(isPresented: $showNow) { NowPlayingView() }
             .modifier(DeleteConfirm(active: !showNow))
             // "Open with" from Files, AirDrop or the share sheet.
@@ -76,6 +83,7 @@ struct LibraryView: View {
     @AppStorage("sort") private var sort = SortMode.title
     @AppStorage("favoritesOnly") private var favoritesOnly = false
     @State private var importing = false
+    @State private var showStats = false
     @State private var query = ""
 
     private var songs: [Track] {
@@ -112,6 +120,9 @@ struct LibraryView: View {
             // Pull down to show it, like Mail and Settings.
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Songs, artists")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Listening Stats", systemImage: "info") { showStats = true }
+                }
                 ToolbarItem {
                     Menu {
                         Group {
@@ -134,6 +145,179 @@ struct LibraryView: View {
             .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r { Task { await player.importFiles(urls) } }
             }
+            .sheet(isPresented: $showStats) { StatsView() }
+    }
+}
+
+// MARK: - Listening stats
+
+private struct DayBar: Identifiable { let id: Date; let minutes: Double }
+private struct TopSong { let track: Track; let seconds: Double; let plays: Int }
+
+struct StatsView: View {
+    @Environment(Player.self) private var player
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmReset = false
+
+    var body: some View {
+        let s = player.stats
+        NavigationStack {
+            Group {
+                if s.seconds < 1 {
+                    ContentUnavailableView("No Listening Yet", systemImage: "chart.bar.fill",
+                                           description: Text("Play some music and your stats show up here."))
+                } else {
+                    content(s)
+                }
+            }
+            .navigationTitle("Listening Stats")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", systemImage: "checkmark") { dismiss() }
+                }
+            }
+            .confirmationDialog("Reset Listening Stats?", isPresented: $confirmReset, titleVisibility: .visible) {
+                Button("Reset Stats", role: .destructive) { player.resetStats() }
+            } message: {
+                Text("Your listening time, plays and top lists start over from zero.")
+            }
+        }
+        // Count the song that's playing right now too.
+        .onAppear { player.logListening() }
+    }
+
+    private func content(_ s: ListenStats) -> some View {
+        let byName = Dictionary(player.tracks.map { ($0.url.lastPathComponent, $0) }, uniquingKeysWith: { a, _ in a })
+        let artists = Array(s.artists.sorted { $0.value > $1.value }.prefix(5))
+        let songs = Array(s.songs.compactMap { k, v in byName[k].map { TopSong(track: $0, seconds: v, plays: s.songPlays[k] ?? 0) } }
+            .sorted { $0.plays == $1.plays ? $0.seconds > $1.seconds : $0.plays > $1.plays }
+            .prefix(5))
+        let week = (0..<7).reversed().map { i in
+            let d = Calendar.current.date(byAdding: .day, value: -i, to: .now) ?? .now
+            return DayBar(id: Calendar.current.startOfDay(for: d), minutes: (s.days[ListenStats.dayKey(d)] ?? 0) / 60)
+        }
+        // Best-loved song of an artist, for their picture.
+        func cover(_ artist: String) -> URL? {
+            player.tracks.filter { ($0.artist.isEmpty ? "Unknown Artist" : $0.artist) == artist }
+                .max { (s.songs[$0.url.lastPathComponent] ?? 0) < (s.songs[$1.url.lastPathComponent] ?? 0) }?.url
+        }
+
+        return List {
+            // Lifetime total + this week, like Screen Time.
+            Section {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Lifetime Listening").font(.subheadline).foregroundStyle(.secondary)
+                    Text(Self.big(s.seconds))
+                        .font(.system(size: 44, weight: .bold, design: .rounded))
+                        .contentTransition(.numericText())
+                    Text("Since \(s.since.formatted(date: .abbreviated, time: .omitted))")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Chart(week) { d in
+                        BarMark(x: .value("Day", d.id, unit: .day), y: .value("Minutes", d.minutes))
+                            .foregroundStyle(Color.pink.gradient)
+                            .cornerRadius(4)
+                    }
+                    .chartXAxis {
+                        AxisMarks(values: .stride(by: .day)) { _ in
+                            AxisValueLabel(format: .dateTime.weekday(.narrow), centered: true)
+                        }
+                    }
+                    .chartYAxis {
+                        AxisMarks(position: .trailing) { v in
+                            AxisGridLine()
+                            AxisValueLabel { Text("\(Int(v.as(Double.self) ?? 0))m") }
+                        }
+                    }
+                    .frame(height: 150)
+                    .padding(.top, 14)
+                }
+                .padding(.vertical, 6)
+            } footer: {
+                Text("Daily average this week: \(Self.time(week.reduce(0) { $0 + $1.minutes } * 60 / 7))")
+            }
+
+            if let top = artists.first {
+                Section("Top Artists") {
+                    // #1 gets the big spot.
+                    HStack(spacing: 14) {
+                        ArtworkView(url: cover(top.key), size: 64, radius: 32)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Most Listened").font(.caption.weight(.semibold)).foregroundStyle(.pink)
+                            Text(top.key).font(.title3.bold()).lineLimit(1)
+                            Text(Self.time(top.value)).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    ForEach(1..<artists.count, id: \.self) { i in
+                        let a = artists[i]
+                        HStack(spacing: 12) {
+                            Text("\(i + 1)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary).frame(width: 18)
+                            ArtworkView(url: cover(a.key), size: 40, radius: 20)
+                            Text(a.key).lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text(Self.time(a.value)).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            if !songs.isEmpty {
+                Section("Top Songs") {
+                    ForEach(songs.indices, id: \.self) { i in
+                        let e = songs[i]
+                        HStack(spacing: 12) {
+                            Text("\(i + 1)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary).frame(width: 18)
+                            ArtworkView(url: e.track.url, size: 44, radius: 6)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(e.track.title)
+                                if !e.track.artist.isEmpty { Text(e.track.artist).font(.subheadline).foregroundStyle(.secondary) }
+                            }
+                            .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text(e.plays == 1 ? "1 play" : "\(e.plays) plays").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            Section("More") {
+                LabeledContent("Plays", value: "\(s.plays)")
+                LabeledContent("Different Songs", value: "\(s.songs.count)")
+                LabeledContent("Artists", value: "\(s.artists.count)")
+                LabeledContent("Day Streak", value: Self.streak(s) == 1 ? "1 day" : "\(Self.streak(s)) days")
+                if let best = s.days.values.max() { LabeledContent("Most in One Day", value: Self.time(best)) }
+                LabeledContent("Favorites", value: "\(player.favorites.count)")
+            }
+
+            Section {
+                Button("Reset Listening Stats", role: .destructive) { confirmReset = true }
+            }
+        }
+    }
+
+    /// "12.4 hr" for the big number, minutes below an hour.
+    static func big(_ sec: Double) -> String {
+        let h = sec / 3600
+        if h < 1 { return "\(Int(sec / 60)) min" }
+        return "\(h.formatted(.number.precision(.fractionLength(h < 100 ? 1 : 0)))) hr"
+    }
+
+    /// "3 hr, 12 min"
+    static func time(_ sec: Double) -> String {
+        Duration.seconds(sec).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated, maximumUnitCount: 2))
+    }
+
+    /// Days in a row with music, up to today (today not counted yet doesn't break it).
+    static func streak(_ s: ListenStats) -> Int {
+        let cal = Calendar.current
+        var d = Date.now
+        if s.days[ListenStats.dayKey(d)] == nil { d = cal.date(byAdding: .day, value: -1, to: d) ?? d }
+        var n = 0
+        while s.days[ListenStats.dayKey(d)] != nil {
+            n += 1
+            d = cal.date(byAdding: .day, value: -1, to: d) ?? d
+        }
+        return n
     }
 }
 
@@ -358,27 +542,32 @@ struct ArtPlaceholder: View {
     }
 }
 
+/// Apple Music's mini player: art, title over artist, play and skip.
 struct MiniPlayer: View {
     @Environment(Player.self) private var player
-    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
 
     var body: some View {
-        HStack(spacing: 12) {
-            ArtworkView(url: player.current?.url, size: 30, radius: 6)
-            Text(player.current?.title ?? "")
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
+        HStack(spacing: 10) {
+            ArtworkView(url: player.current?.url, size: 34, radius: 7)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(player.current?.title ?? "").font(.subheadline.weight(.semibold))
+                if let a = player.current?.artist, !a.isEmpty {
+                    Text(a).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
             Spacer(minLength: 0)
             Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") { player.toggle() }
                 .contentTransition(.symbolEffect(.replace))
-            if placement != .inline {
-                Button("Next", systemImage: "forward.fill") { player.next() }
-            }
+                .frame(width: 38, height: 44)
+            Button("Next", systemImage: "forward.fill") { player.next() }
+                .frame(width: 38, height: 44)
         }
         .labelStyle(.iconOnly)
         .buttonStyle(.plain)
         .font(.title3)
-        .padding(.horizontal, 16)
+        .padding(.leading, 9)
+        .padding(.trailing, 8)
     }
 }
 
@@ -509,7 +698,6 @@ struct NowPlayingView: View {
         HStack(spacing: 0) {
             ToggleIcon(systemImage: "shuffle", on: player.shuffle) { player.toggleShuffle() }
                 .frame(maxWidth: .infinity)
-            RoutePicker().frame(width: 44, height: 44).frame(maxWidth: .infinity)
             ToggleIcon(systemImage: "list.bullet", on: false) { showQueue = true }
                 .frame(maxWidth: .infinity)
             ToggleIcon(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) { player.cycleRepeat() }
@@ -743,16 +931,4 @@ struct PressStyle: ButtonStyle {
             .animation(.spring(duration: 0.2), value: configuration.isPressed)
             .frame(maxWidth: .infinity)
     }
-}
-
-/// Apple's AirPlay / Bluetooth output picker.
-struct RoutePicker: UIViewRepresentable {
-    func makeUIView(context: Context) -> AVRoutePickerView {
-        let v = AVRoutePickerView()
-        v.tintColor = UIColor.white.withAlphaComponent(0.6)
-        v.activeTintColor = .systemPink
-        v.prioritizesVideoDevices = false
-        return v
-    }
-    func updateUIView(_ v: AVRoutePickerView, context: Context) {}
 }

@@ -7,6 +7,7 @@ A small SwiftUI music player for your own audio files (mp3, m4a, aac, wav, aiff,
 - Search, sort (title, artist, recently added), favorites filter
 - Up Next queue: Play Next, Add to Queue, drag to reorder
 - Sleep timer (15 to 60 min or end of song) with a soft fade-out
+- Listening stats (the i button): lifetime hours, top artists and songs, this week chart, streak
 - Remembers the last song and position between launches
 - "Open with Tunes" from AirDrop / Files
 - iOS 26.1+ Liquid Glass design: glass tab bar with search tab, Apple Music style bottom mini player, glass controls, zoom transition
