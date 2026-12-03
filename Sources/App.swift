@@ -13,39 +13,59 @@ struct MusicPlayerApp: App {
 }
 
 /// Reads as little player state as possible, so playing/pausing doesn't redraw the whole app.
+/// No tab bar: one songs screen, search under the title, and a floating glass mini player.
 struct RootView: View {
     @Environment(Player.self) private var player
     @Environment(\.scenePhase) private var phase
     @State private var showNow = false
-    @State private var query = ""
 
     var body: some View {
-        TabView {
-            Tab("Songs", systemImage: "music.note.list") {
-                NavigationStack { LibraryView() }
+        NavigationStack { LibraryView() }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if player.current != nil {
+                    MiniPlayer()
+                        .frame(height: 58)
+                        .contentShape(.capsule)
+                        .onTapGesture { if !MenuGuard.swallowTap() { showNow = true } }
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 2)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
-            Tab(role: .search) {
-                NavigationStack { SearchView(query: query) }
+            .animation(.snappy, value: player.current == nil)
+            .sheet(isPresented: $showNow) { NowPlayingView() }
+            .modifier(DeleteConfirm(active: !showNow))
+            // "Open with" from Files, AirDrop or the share sheet.
+            .onOpenURL { url in Task { await player.importFiles([url]) } }
+            .onChange(of: phase) { _, p in
+                // Pick up songs dropped into the app's folder from Files or a computer.
+                if p == .active { Task { await player.reload() } }
+                if p == .background { player.saveState() }
             }
-        }
-        // Apple's search-tab pattern: the field lives in the tab bar and opens when you pick the tab.
-        .searchable(text: $query, prompt: "Songs, artists")
-        .tabViewSearchActivation(.searchTabSelection)
-        .tabBarMinimizeBehavior(.onScrollDown)
-        .tabViewBottomAccessory(isEnabled: player.current != nil) {
-            MiniPlayer()
-                .contentShape(.rect)
-                .onTapGesture { showNow = true }
-        }
-        .sheet(isPresented: $showNow) { NowPlayingView() }
-        .modifier(DeleteConfirm(active: !showNow))
-        // "Open with Tunes" from Files, AirDrop or the share sheet.
-        .onOpenURL { url in Task { await player.importFiles([url]) } }
-        .onChange(of: phase) { _, p in
-            // Pick up songs dropped into the app's folder from Files or a computer.
-            if p == .active { Task { await player.reload() } }
-            if p == .background { player.saveState() }
-        }
+    }
+}
+
+/// iOS lets a tap that closes a menu "fall through" to whatever is under it.
+/// Menus report when they open; the next tap anywhere only closes the menu.
+@MainActor enum MenuGuard {
+    private static var open = false
+    private static var closedAt = Date.distantPast
+
+    static func opened() { open = true }
+    static func closed() { open = false; closedAt = .now }
+
+    /// True if this tap was the one that closed a menu (so it should do nothing).
+    static func swallowTap() -> Bool {
+        if open { open = false; closedAt = .now; return true }
+        return Date.now.timeIntervalSince(closedAt) < 0.4
+    }
+}
+
+extension View {
+    /// Put on a menu's content so taps that close the menu don't also hit what's underneath.
+    func guardsTapThrough() -> some View {
+        onAppear { MenuGuard.opened() }.onDisappear { MenuGuard.closed() }
     }
 }
 
@@ -56,9 +76,15 @@ struct LibraryView: View {
     @AppStorage("sort") private var sort = SortMode.title
     @AppStorage("favoritesOnly") private var favoritesOnly = false
     @State private var importing = false
+    @State private var query = ""
 
     private var songs: [Track] {
         var list = favoritesOnly ? player.tracks.filter { player.isFavorite($0) } : player.tracks
+        let q = query.trimmingCharacters(in: .whitespaces)
+        if !q.isEmpty {
+            // localizedStandardContains ignores case and accents, like the system search.
+            list = list.filter { $0.title.localizedStandardContains(q) || $0.artist.localizedStandardContains(q) }
+        }
         switch sort {
         case .title:
             break // the library is already sorted by title
@@ -73,18 +99,28 @@ struct LibraryView: View {
         return list
     }
 
+    private var emptyKind: EmptyKind {
+        if player.tracks.isEmpty { return .library }
+        return query.trimmingCharacters(in: .whitespaces).isEmpty ? .favorites : .search
+    }
+
     var body: some View {
         let list = songs
-        SongList(tracks: list, empty: player.tracks.isEmpty ? .library : .favorites)
+        SongList(tracks: list, empty: emptyKind)
             .navigationTitle("Songs")
             .navigationSubtitle(list.isEmpty ? "" : list.count == 1 ? "1 song" : "\(list.count) songs")
+            // Pull down to show it, like Mail and Settings.
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Songs, artists")
             .toolbar {
                 ToolbarItem {
                     Menu {
-                        Picker("Sort By", selection: $sort) {
-                            ForEach(SortMode.allCases) { Text($0.rawValue).tag($0) }
+                        Group {
+                            Picker("Sort By", selection: $sort) {
+                                ForEach(SortMode.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            Toggle("Favorites Only", systemImage: "star", isOn: $favoritesOnly)
                         }
-                        Toggle("Favorites Only", systemImage: "star", isOn: $favoritesOnly)
+                        .guardsTapThrough()
                     } label: {
                         Label("Sort and Filter", systemImage: favoritesOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
                     }
@@ -101,21 +137,6 @@ struct LibraryView: View {
     }
 }
 
-struct SearchView: View {
-    @Environment(Player.self) private var player
-    let query: String
-
-    var body: some View {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        // localizedStandardContains ignores case and accents, like the system search.
-        let results = q.isEmpty ? player.tracks : player.tracks.filter {
-            $0.title.localizedStandardContains(q) || $0.artist.localizedStandardContains(q)
-        }
-        SongList(tracks: results, empty: player.tracks.isEmpty ? .library : .search)
-            .navigationTitle("Search")
-    }
-}
-
 enum EmptyKind { case library, favorites, search }
 
 struct SongList: View {
@@ -125,41 +146,50 @@ struct SongList: View {
     @State private var queued = 0
 
     var body: some View {
-        List(tracks) { t in
-            TrackRow(track: t)
-                .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 8))
-                .listRowSeparator(t.id == tracks.first?.id ? .hidden : .automatic, edges: .top)
-                .contextMenu { TrackActions(track: t) }
-                .tint(.primary) // white menu icons, like Apple Music
-                // Swipe right = Play Next, like Apple Music. A full swipe triggers it straight away.
-                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                    Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
-                        player.playNext(t)
-                        queued += 1
-                    }
+        List {
+            ForEach(tracks) { t in
+                TrackRow(track: t)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 8))
+                    .listRowSeparator(t.id == tracks.first?.id ? .hidden : .automatic, edges: .top)
+                    .contextMenu { TrackActions(track: t).guardsTapThrough() }
+                    .tint(.primary) // white menu icons, like Apple Music
+                    // Swipe right = Play Next, like Apple Music. A full swipe triggers it straight away.
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
+                            player.playNext(t)
+                            queued += 1
+                        }
                         .tint(Color(red: 0.42, green: 0.47, blue: 0.96))
-                }
-                .swipeActions(edge: .trailing) {
-                    Button("Delete", systemImage: "trash") { player.pendingDelete = t }
-                        .tint(.red)
-                }
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button("Delete", systemImage: "trash") { player.pendingDelete = t }
+                            .tint(.red)
+                    }
+            }
+            // Inside the list (not an overlay) so it moves with pull-to-search and pull-to-refresh.
+            if tracks.isEmpty {
+                emptyView
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 100)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
         }
         .listStyle(.plain)
         .sensoryFeedback(.success, trigger: queued)
         .refreshable { await player.reload() }
-        .overlay {
-            if tracks.isEmpty {
-                switch empty {
-                case .library:
-                    ContentUnavailableView("No music yet", systemImage: "music.note",
-                                           description: Text("Tap + to add songs from Files, or use “Open with Pulse” from AirDrop."))
-                case .favorites:
-                    ContentUnavailableView("No favorites yet", systemImage: "star",
-                                           description: Text("Tap the star in the player, or a song's ⋯ menu, to add it here."))
-                case .search:
-                    ContentUnavailableView.search
-                }
-            }
+    }
+
+    @ViewBuilder private var emptyView: some View {
+        switch empty {
+        case .library:
+            ContentUnavailableView("No music yet", systemImage: "music.note",
+                                   description: Text("Tap + to add songs from Files, or AirDrop them and pick “Open with”."))
+        case .favorites:
+            ContentUnavailableView("No favorites yet", systemImage: "star",
+                                   description: Text("Tap the star in the player, or a song's ⋯ menu, to add it here."))
+        case .search:
+            ContentUnavailableView.search
         }
     }
 }
@@ -228,7 +258,7 @@ struct TrackRow: View {
                 .foregroundStyle(.secondary)
                 .opacity(player.isFavorite(track) ? 1 : 0)
                 .frame(width: 12)
-            Button { player.play(track) } label: {
+            Button { if !MenuGuard.swallowTap() { player.play(track) } } label: {
                 HStack(spacing: 12) {
                     ArtworkView(url: track.url, size: 50, radius: 6)
                         .overlay { if player.current == track { PlayingBadge() } }
@@ -243,7 +273,7 @@ struct TrackRow: View {
             }
             .buttonStyle(RowPressStyle())
             Menu {
-                TrackActions(track: track)
+                TrackActions(track: track).guardsTapThrough()
             } label: {
                 Image(systemName: "ellipsis")
                     .foregroundStyle(Color.primary)
@@ -258,13 +288,20 @@ struct TrackRow: View {
 
 struct PlayingBadge: View {
     @Environment(Player.self) private var player
+
     var body: some View {
         ZStack {
             Color.black.opacity(0.45)
-            Image(systemName: "waveform")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(.white)
-                .symbolEffect(.variableColor.iterative.dimInactiveLayers, isActive: player.isPlaying)
+            // Bars follow the song's actual loudness, ~12 times a second, only while playing.
+            TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !player.isPlaying)) { _ in
+                let lv = player.meter()
+                HStack(spacing: 2.5) {
+                    ForEach(0..<4, id: \.self) { i in
+                        Capsule().fill(.white).frame(width: 3, height: 4 + 18 * CGFloat(lv[i]))
+                    }
+                }
+                .animation(.easeOut(duration: 0.12), value: lv)
+            }
         }
         .clipShape(.rect(cornerRadius: 6))
     }
@@ -427,6 +464,7 @@ struct NowPlayingView: View {
                         }
                     }
                     Section { DeleteSongButton(track: t) }
+                        .guardsTapThrough()
                 } label: {
                     Image(systemName: "ellipsis")
                         .frame(width: 32, height: 32)

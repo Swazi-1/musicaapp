@@ -319,6 +319,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         audio?.stop()
         a.delegate = self
+        a.isMeteringEnabled = true
         a.prepareToPlay()
         if position > 0, position < a.duration { a.currentTime = position }
         if autoplay {
@@ -354,6 +355,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         isPlaying = a.isPlaying
         updateNowPlaying()
+    }
+
+    /// 0...1 loudness for the playing badge's 4 bars (average and peak of each channel).
+    func meter() -> [Float] {
+        guard let a = audio, a.isPlaying else { return [0, 0, 0, 0] }
+        a.updateMeters()
+        func n(_ db: Float) -> Float { max(0, min(1, (db + 40) / 40)) }
+        let r = a.numberOfChannels > 1 ? 1 : 0
+        return [n(a.averagePower(forChannel: 0)), n(a.peakPower(forChannel: 0)),
+                n(a.peakPower(forChannel: r)), n(a.averagePower(forChannel: r))]
     }
 
     func toggle() { resume(!(audio?.isPlaying ?? false)) }
