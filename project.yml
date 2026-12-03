@@ -2,7 +2,7 @@ name: MusicPlayer
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "26.0"
 targets:
   MusicPlayer:
     type: application

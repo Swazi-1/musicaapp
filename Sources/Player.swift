@@ -1,6 +1,52 @@
 import AVFoundation
 import MediaPlayer
 import Observation
+import UIKit
+import ImageIO
+
+/// Cover art: read from the file's tags, downsampled with ImageIO (never decodes the full-size image), cached in memory.
+enum Artwork {
+    nonisolated(unsafe) private static let cache = NSCache<NSString, UIImage>()
+
+    static func load(_ url: URL, px: CGFloat) async -> UIImage? {
+        let key = "\(url.lastPathComponent)#\(Int(px))" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        guard let items = try? await AVURLAsset(url: url).load(.commonMetadata),
+              let item = AVMetadataItem.metadataItems(from: items, filteredByIdentifier: .commonIdentifierArtwork).first,
+              let data = try? await item.load(.dataValue),
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: px,
+              ] as CFDictionary)
+        else { return nil }
+        let img = UIImage(cgImage: cg)
+        cache.setObject(img, forKey: key)
+        return img
+    }
+
+    /// Shown on the lock screen when a song has no cover art.
+    static let placeholder: UIImage = {
+        let s: CGFloat = 600
+        return UIGraphicsImageRenderer(size: CGSize(width: s, height: s)).image { ctx in
+            let colors = [UIColor.systemPink.cgColor, UIColor.systemPurple.cgColor] as CFArray
+            if let g = CGGradient(colorsSpace: nil, colors: colors, locations: nil) {
+                ctx.cgContext.drawLinearGradient(g, start: .zero, end: CGPoint(x: s, y: s), options: [])
+            }
+            let cfg = UIImage.SymbolConfiguration(pointSize: 250, weight: .semibold)
+            if let note = UIImage(systemName: "music.note", withConfiguration: cfg)?.withTintColor(.white, renderingMode: .alwaysOriginal) {
+                note.draw(at: CGPoint(x: (s - note.size.width) / 2, y: (s - note.size.height) / 2))
+            }
+        }
+    }()
+
+    /// Built outside the main actor with a @Sendable handler: MediaPlayer calls it on a background
+    /// thread, and a main-actor closure here traps at runtime.
+    static func nowPlaying(_ img: UIImage) -> MPMediaItemArtwork {
+        MPMediaItemArtwork(boundsSize: img.size) { @Sendable _ in img }
+    }
+}
 
 struct Track: Identifiable, Hashable, Sendable {
     let url: URL
@@ -17,6 +63,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     var shuffle = false
 
     @ObservationIgnored private var audio: AVAudioPlayer?
+    @ObservationIgnored private var lockArt: MPMediaItemArtwork?
     @ObservationIgnored private let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "caf"]
 
@@ -83,7 +130,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         audio = a
         current = t
         isPlaying = true
+        lockArt = nil
         updateNowPlaying()
+        Task {
+            let img = await Artwork.load(t.url, px: 600) ?? Artwork.placeholder
+            guard current == t else { return }
+            lockArt = Artwork.nowPlaying(img)
+            updateNowPlaying()
+        }
     }
 
     func resume(_ on: Bool) {
@@ -133,13 +187,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func updateNowPlaying() {
         guard let t = current, let a = audio else { return }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+        var info: [String: Any] = [
             MPMediaItemPropertyTitle: t.title,
             MPMediaItemPropertyArtist: t.artist,
             MPMediaItemPropertyPlaybackDuration: a.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: a.currentTime,
             MPNowPlayingInfoPropertyPlaybackRate: a.isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
+        if let lockArt { info[MPMediaItemPropertyArtwork] = lockArt }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     private func setupRemote() {
