@@ -267,20 +267,26 @@ struct ArtworkView: View {
     let radius: CGFloat
     @Environment(\.displayScale) private var scale
     @State private var img: UIImage?
+    @State private var loadedURL: URL?
 
     var body: some View {
+        let px = size * scale
+        // Cached art draws on the very first frame (no flash when rows redraw or get reused).
+        // .some(nil) = song has no art, nil = still loading.
+        let art: UIImage?? = url.flatMap { Artwork.cached($0, px: px) } ?? (url != nil && loadedURL == url ? .some(img) : nil)
         ZStack {
-            if let img {
-                Image(uiImage: img).resizable().scaledToFill()
-            } else {
-                ArtPlaceholder(symbolSize: size * 0.4)
+            switch art {
+            case .some(.some(let i)): Image(uiImage: i).resizable().scaledToFill()
+            case .some(.none): ArtPlaceholder(symbolSize: size * 0.4)
+            case .none: Color.gray.opacity(0.2)
             }
         }
         .frame(width: size, height: size)
         .clipShape(.rect(cornerRadius: radius))
         .task(id: url) {
-            img = nil
-            if let url { img = await Artwork.load(url, px: size * scale) }
+            guard let url, Artwork.cached(url, px: px) == nil else { return }
+            img = await Artwork.load(url, px: px)
+            loadedURL = url
         }
     }
 }

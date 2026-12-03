@@ -33,11 +33,18 @@ enum Artwork {
     }()
     static let defaultBackground = Color(white: 0.18)
 
+    private static func key(_ url: URL, _ px: CGFloat) -> NSString { "\(url.lastPathComponent)#\(Int(px))" as NSString }
+
+    /// Instant cache check: .some(image), .some(nil) when the song has no art, nil when not loaded yet.
+    static func cached(_ url: URL, px: CGFloat) -> UIImage?? {
+        guard let hit = cache.object(forKey: key(url, px)) else { return nil }
+        return .some(hit as? UIImage)
+    }
+
     static func load(_ url: URL, px: CGFloat) async -> UIImage? {
-        let key = "\(url.lastPathComponent)#\(Int(px))" as NSString
-        if let hit = cache.object(forKey: key) { return hit as? UIImage }
+        if let hit = cached(url, px: px) { return hit }
         let img = await decode(url, px: px)
-        cache.setObject((img as AnyObject?) ?? NSNull(), forKey: key)
+        cache.setObject((img as AnyObject?) ?? NSNull(), forKey: key(url, px))
         return img
     }
 
