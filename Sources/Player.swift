@@ -1,12 +1,26 @@
 import AVFoundation
+import ImageIO
 import MediaPlayer
 import Observation
+import SwiftUI
 import UIKit
-import ImageIO
+
+struct Track: Identifiable, Hashable, Sendable {
+    let url: URL
+    var id: URL { url }
+    var title: String
+    var artist: String
+}
+
+enum RepeatMode {
+    case off, all, one
+    var icon: String { self == .one ? "repeat.1" : "repeat" }
+}
 
 /// Cover art: read from the file's tags, downsampled with ImageIO (never decodes the full-size image), cached in memory.
 enum Artwork {
     nonisolated(unsafe) private static let cache = NSCache<NSString, UIImage>()
+    static let defaultBackground = Color(white: 0.18)
 
     static func load(_ url: URL, px: CGFloat) async -> UIImage? {
         let key = "\(url.lastPathComponent)#\(Int(px))" as NSString
@@ -24,6 +38,33 @@ enum Artwork {
         let img = UIImage(cgImage: cg)
         cache.setObject(img, forKey: key)
         return img
+    }
+
+    /// Big art for the player plus a background color taken from it, both made off the main thread.
+    static func forPlayer(_ url: URL) async -> (UIImage?, Color) {
+        guard let img = await load(url, px: 1000) else { return (nil, defaultBackground) }
+        return (img, background(of: img))
+    }
+
+    /// Averages the art down to 8×8 pixels, then keeps the hue but caps brightness so white text stays readable.
+    private static func background(of img: UIImage) -> Color {
+        guard let cg = img.cgImage else { return defaultBackground }
+        var px = [UInt8](repeating: 0, count: 8 * 8 * 4)
+        let ok = px.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(data: buf.baseAddress, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 8, height: 8))
+            return true
+        }
+        guard ok else { return defaultBackground }
+        var r = 0, g = 0, b = 0
+        for i in stride(from: 0, to: px.count, by: 4) { r += Int(px[i]); g += Int(px[i + 1]); b += Int(px[i + 2]) }
+        let n = CGFloat(64 * 255)
+        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
+        UIColor(red: CGFloat(r) / n, green: CGFloat(g) / n, blue: CGFloat(b) / n, alpha: 1).getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+        return Color(hue: h, saturation: min(s, 0.6), brightness: min(max(v, 0.22), 0.42))
     }
 
     /// Shown on the lock screen when a song has no cover art.
@@ -48,19 +89,16 @@ enum Artwork {
     }
 }
 
-struct Track: Identifiable, Hashable, Sendable {
-    let url: URL
-    var id: URL { url }
-    var title: String
-    var artist: String
-}
-
 @MainActor @Observable
 final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var tracks: [Track] = []
     private(set) var current: Track?
     private(set) var isPlaying = false
+    private(set) var art: UIImage?
+    private(set) var background = Artwork.defaultBackground
+    private(set) var favorites = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
     var shuffle = false
+    var repeatMode = RepeatMode.off
 
     @ObservationIgnored private var audio: AVAudioPlayer?
     @ObservationIgnored private var lockArt: MPMediaItemArtwork?
@@ -119,6 +157,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         tracks.removeAll { $0 == t }
     }
 
+    func isFavorite(_ t: Track) -> Bool { favorites.contains(t.url.lastPathComponent) }
+
+    func toggleFavorite(_ t: Track) {
+        let k = t.url.lastPathComponent
+        if favorites.remove(k) == nil { favorites.insert(k) }
+        UserDefaults.standard.set(Array(favorites), forKey: "favorites")
+    }
+
     // MARK: Playback
 
     func play(_ t: Track) {
@@ -133,9 +179,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         lockArt = nil
         updateNowPlaying()
         Task {
-            let img = await Artwork.load(t.url, px: 600) ?? Artwork.placeholder
+            let (img, bg) = await Artwork.forPlayer(t.url)
             guard current == t else { return }
-            lockArt = Artwork.nowPlaying(img)
+            art = img
+            background = bg
+            lockArt = Artwork.nowPlaying(img ?? Artwork.placeholder)
             updateNowPlaying()
         }
     }
@@ -164,11 +212,17 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         updateNowPlaying()
     }
 
+    func cycleRepeat() {
+        repeatMode = switch repeatMode { case .off: .all; case .all: .one; case .one: .off }
+    }
+
     func stop() {
         audio?.stop()
         audio = nil
         current = nil
         isPlaying = false
+        art = nil
+        background = Artwork.defaultBackground
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -179,8 +233,19 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         play(tracks[((i + d) % tracks.count + tracks.count) % tracks.count])
     }
 
+    private func finished() {
+        guard let t = current else { return }
+        if repeatMode == .one { play(t); return }
+        if repeatMode == .off, !shuffle, tracks.last == t {
+            isPlaying = false
+            updateNowPlaying()
+            return
+        }
+        next()
+    }
+
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in self.next() }
+        Task { @MainActor in self.finished() }
     }
 
     // MARK: Lock screen / Control Center

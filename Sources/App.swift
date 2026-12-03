@@ -1,4 +1,5 @@
 import AVKit
+import MediaPlayer
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -6,7 +7,7 @@ import UniformTypeIdentifiers
 struct MusicPlayerApp: App {
     @State private var player = Player()
     var body: some Scene {
-        WindowGroup { RootView().environment(player) }
+        WindowGroup { RootView().environment(player).tint(.pink) }
     }
 }
 
@@ -57,8 +58,10 @@ struct SongsView: View {
     var body: some View {
         List {
             ForEach(tracks) { t in
-                Button { player.play(t) } label: { TrackRow(track: t, active: player.current == t, playing: player.isPlaying) }
-                    .listRowSeparator(.hidden)
+                Button { player.play(t) } label: {
+                    TrackRow(track: t, active: player.current == t, playing: player.isPlaying, favorite: player.isFavorite(t))
+                }
+                .listRowSeparator(.hidden)
             }
             .onDelete { idx in idx.map { tracks[$0] }.forEach(player.delete) }
         }
@@ -85,7 +88,7 @@ struct SongsView: View {
 }
 
 struct TrackRow: View {
-    let track: Track, active: Bool, playing: Bool
+    let track: Track, active: Bool, playing: Bool, favorite: Bool
     var body: some View {
         HStack(spacing: 12) {
             ArtworkView(url: track.url, size: 48, radius: 8)
@@ -95,6 +98,7 @@ struct TrackRow: View {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
+            if favorite { Image(systemName: "star.fill").font(.caption).foregroundStyle(.secondary) }
             if active {
                 Image(systemName: "waveform")
                     .symbolEffect(.variableColor.iterative, isActive: playing)
@@ -118,10 +122,7 @@ struct ArtworkView: View {
             if let img {
                 Image(uiImage: img).resizable().scaledToFill()
             } else {
-                LinearGradient(colors: [.pink, .purple], startPoint: .topLeading, endPoint: .bottomTrailing)
-                Image(systemName: "music.note")
-                    .font(.system(size: size * 0.4, weight: .semibold))
-                    .foregroundStyle(.white)
+                ArtPlaceholder(symbolSize: size * 0.4)
             }
         }
         .frame(width: size, height: size)
@@ -129,6 +130,18 @@ struct ArtworkView: View {
         .task(id: url) {
             img = nil
             if let url { img = await Artwork.load(url, px: size * scale) }
+        }
+    }
+}
+
+struct ArtPlaceholder: View {
+    var symbolSize: CGFloat
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [.pink, .purple], startPoint: .topLeading, endPoint: .bottomTrailing)
+            Image(systemName: "music.note")
+                .font(.system(size: symbolSize, weight: .semibold))
+                .foregroundStyle(.white)
         }
     }
 }
@@ -157,74 +170,166 @@ struct MiniPlayer: View {
     }
 }
 
+// MARK: - Full player
+
 struct NowPlayingView: View {
     @Environment(Player.self) private var player
-    @State private var scrub: Double?
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(spacing: 28) {
-            ArtworkView(url: player.current?.url, size: 320, radius: 24)
-                .shadow(radius: 20, y: 10)
-                .scaleEffect(player.isPlaying ? 1 : 0.85)
-                .animation(.spring(duration: 0.4), value: player.isPlaying)
-                .padding(.top, 32)
+        VStack(spacing: 0) {
+            Spacer(minLength: 20)
+            cover
+            Spacer(minLength: 20)
+            titleRow
+            ScrubBar().padding(.top, 22)
+            transport.padding(.vertical, 30)
+            volume
+            bottomRow.padding(.top, 26).padding(.bottom, 8)
+        }
+        .padding(.horizontal, 30)
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .presentationDragIndicator(.visible)
+        .presentationBackground {
+            LinearGradient(colors: [player.background, player.background.mix(with: .black, by: 0.45)],
+                           startPoint: .top, endPoint: .bottom)
+                .animation(.easeInOut(duration: 0.6), value: player.background)
+        }
+    }
 
-            VStack(spacing: 4) {
-                Text(player.current?.title ?? "").font(.title2.bold())
-                Text(player.current?.artist ?? "").font(.title3).foregroundStyle(.secondary)
+    /// Square art that shrinks back when paused, like the system player.
+    private var cover: some View {
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                if let art = player.art {
+                    Image(uiImage: art).resizable().scaledToFill()
+                } else {
+                    ArtPlaceholder(symbolSize: 90)
+                }
+            }
+            .clipShape(.rect(cornerRadius: 12))
+            .shadow(color: .black.opacity(0.35), radius: player.isPlaying ? 28 : 10, y: player.isPlaying ? 16 : 6)
+            .scaleEffect(player.isPlaying ? 1 : 0.78)
+            .animation(.spring(response: 0.45, dampingFraction: 0.72), value: player.isPlaying)
+    }
+
+    private var titleRow: some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(player.current?.title ?? "").font(.title3.bold())
+                Text(player.current?.artist ?? "").font(.title3).foregroundStyle(.white.opacity(0.6))
             }
             .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            // Redraws only twice a second, and not at all while paused.
-            TimelineView(.animation(minimumInterval: 0.5, paused: !player.isPlaying || scrub != nil)) { _ in
-                VStack(spacing: 6) {
-                    Slider(value: Binding(get: { scrub ?? player.time }, set: { scrub = $0 }),
-                           in: 0...max(player.duration, 1)) { editing in
-                        if !editing, let s = scrub { player.seek(s); scrub = nil }
-                    }
-                    HStack {
-                        Text(fmt(scrub ?? player.time))
-                        Spacer()
-                        Text("-" + fmt(player.duration - (scrub ?? player.time)))
-                    }
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                }
-            }
-
-            GlassEffectContainer(spacing: 24) {
-                HStack(spacing: 24) {
-                    Button("Shuffle", systemImage: "shuffle") { player.shuffle.toggle() }
-                        .foregroundStyle(player.shuffle ? Color.accentColor : .primary)
-                        .buttonStyle(.glass)
-                    Button("Previous", systemImage: "backward.fill") { player.prev() }
-                        .buttonStyle(.glass)
-                    Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") { player.toggle() }
-                        .font(.largeTitle)
-                        .contentTransition(.symbolEffect(.replace))
-                        .buttonStyle(.glassProminent)
-                    Button("Next", systemImage: "forward.fill") { player.next() }
-                        .buttonStyle(.glass)
-                    RoutePicker().frame(width: 44, height: 44).glassEffect(in: .circle)
-                }
-            }
-            .labelStyle(.iconOnly)
-            .buttonBorderShape(.circle)
-            .controlSize(.large)
-            .font(.title2)
-
             Spacer(minLength: 0)
+            if let t = player.current {
+                let fav = player.isFavorite(t)
+                Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.fill" : "star") { player.toggleFavorite(t) }
+                    .symbolEffect(.bounce, value: fav)
+                    .frame(width: 32, height: 32)
+                Menu {
+                    Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star") { player.toggleFavorite(t) }
+                    Button("Delete from Library", systemImage: "trash", role: .destructive) {
+                        dismiss()
+                        player.delete(t)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .frame(width: 32, height: 32)
+                        .background(.white.opacity(0.14), in: .circle)
+                }
+            }
         }
-        .padding(.horizontal, 28)
-        .background {
-            ArtworkView(url: player.current?.url, size: 120, radius: 0)
-                .scaleEffect(9)
-                .blur(radius: 50)
-                .opacity(0.55)
-                .ignoresSafeArea()
+        .labelStyle(.iconOnly)
+        .font(.title3)
+        .buttonStyle(.plain)
+    }
+
+    private var transport: some View {
+        HStack(spacing: 0) {
+            Button("Previous", systemImage: "backward.fill") { player.prev() }
+                .font(.system(size: 34))
+            Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") { player.toggle() }
+                .font(.system(size: 50))
+                .contentTransition(.symbolEffect(.replace))
+            Button("Next", systemImage: "forward.fill") { player.next() }
+                .font(.system(size: 34))
         }
-        .presentationDragIndicator(.visible)
+        .labelStyle(.iconOnly)
+        .buttonStyle(PressStyle())
+    }
+
+    private var volume: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "speaker.fill")
+            VolumeSlider().frame(height: 34)
+            Image(systemName: "speaker.wave.3.fill")
+        }
+        .font(.caption)
+        .foregroundStyle(.white.opacity(0.55))
+    }
+
+    private var bottomRow: some View {
+        HStack {
+            Button("Shuffle", systemImage: "shuffle") { player.shuffle.toggle() }
+                .foregroundStyle(.white.opacity(player.shuffle ? 1 : 0.5))
+                .background(player.shuffle ? .white.opacity(0.18) : .clear, in: .circle)
+                .frame(maxWidth: .infinity)
+            RoutePicker().frame(width: 40, height: 40).frame(maxWidth: .infinity)
+            Button("Repeat", systemImage: player.repeatMode.icon) { player.cycleRepeat() }
+                .foregroundStyle(.white.opacity(player.repeatMode == .off ? 0.5 : 1))
+                .background(player.repeatMode == .off ? .clear : .white.opacity(0.18), in: .circle)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(maxWidth: .infinity)
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.plain)
+        .font(.title3)
+        .frame(height: 40)
+        .buttonBorderShape(.circle)
+        .controlSize(.large)
+    }
+}
+
+/// Thin progress bar that grows while you drag it, like the system player.
+/// Redraws twice a second at most, and not at all while paused.
+struct ScrubBar: View {
+    @Environment(Player.self) private var player
+    @State private var drag: Double?
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.5, paused: !player.isPlaying || drag != nil)) { _ in
+            let dur = max(player.duration, 0.01)
+            let frac = min(max(drag ?? player.time / dur, 0), 1)
+            VStack(spacing: 8) {
+                GeometryReader { g in
+                    ZStack(alignment: .leading) {
+                        Rectangle().fill(.white.opacity(0.22))
+                        Rectangle().fill(.white.opacity(drag == nil ? 0.7 : 1)).frame(width: g.size.width * frac)
+                    }
+                    .frame(height: drag == nil ? 7 : 12)
+                    .clipShape(.capsule)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(.rect)
+                    .gesture(DragGesture(minimumDistance: 0)
+                        .onChanged { v in drag = min(max(v.location.x / g.size.width, 0), 1) }
+                        .onEnded { _ in
+                            if let d = drag { player.seek(d * dur) }
+                            drag = nil
+                        })
+                }
+                .frame(height: 20)
+                .animation(.spring(duration: 0.25), value: drag == nil)
+                HStack {
+                    Text(fmt(frac * dur))
+                    Spacer()
+                    Text("-" + fmt(dur - frac * dur))
+                }
+                .font(.caption.monospacedDigit().weight(.medium))
+                .foregroundStyle(.white.opacity(0.5))
+            }
+        }
     }
 
     private func fmt(_ t: TimeInterval) -> String {
@@ -233,11 +338,35 @@ struct NowPlayingView: View {
     }
 }
 
+/// Big plain icon buttons that dip and get a soft circle when pressed.
+struct PressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .frame(width: 80, height: 80)
+            .background(.white.opacity(configuration.isPressed ? 0.15 : 0), in: .circle)
+            .scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .animation(.spring(duration: 0.2), value: configuration.isPressed)
+            .frame(maxWidth: .infinity)
+    }
+}
+
+/// The system volume slider (moves the real device volume), drawn without a thumb.
+struct VolumeSlider: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let v = MPVolumeView(frame: .zero)
+        v.setVolumeThumbImage(UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }, for: .normal)
+        v.tintColor = .white
+        return v
+    }
+    func updateUIView(_ v: MPVolumeView, context: Context) {}
+}
+
 /// Apple's AirPlay / Bluetooth output picker.
 struct RoutePicker: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let v = AVRoutePickerView()
-        v.tintColor = .label
+        v.tintColor = .white
+        v.activeTintColor = .systemPink
         v.prioritizesVideoDevices = false
         return v
     }
