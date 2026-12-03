@@ -386,6 +386,12 @@ struct NowPlayingView: View {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
+            if player.sleepActive {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.6))
+                    .transition(.scale.combined(with: .opacity))
+            }
             if let t = player.current {
                 let fav = player.isFavorite(t)
                 Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.fill" : "star") { player.toggleFavorite(t) }
@@ -393,6 +399,7 @@ struct NowPlayingView: View {
                     .frame(width: 32, height: 32)
                 Menu {
                     TrackActions(track: t)
+                    Section { SleepMenu() }
                 } label: {
                     Image(systemName: "ellipsis")
                         .frame(width: 32, height: 32)
@@ -423,8 +430,6 @@ struct NowPlayingView: View {
     private var bottomRow: some View {
         HStack(spacing: 0) {
             ToggleIcon(systemImage: "shuffle", on: player.shuffle) { player.toggleShuffle() }
-                .frame(maxWidth: .infinity)
-            SleepMenu()
                 .frame(maxWidth: .infinity)
             RoutePicker().frame(width: 44, height: 44).frame(maxWidth: .infinity)
             ToggleIcon(systemImage: "list.bullet", on: false) { showQueue = true }
@@ -501,7 +506,7 @@ struct QueueRow: View {
     }
 }
 
-/// Sleep timer: pick a time or "end of song". The music fades out, then pauses.
+/// Sleep timer submenu in the full player's ⋯ menu. The music fades out, then pauses.
 struct SleepMenu: View {
     @Environment(Player.self) private var player
 
@@ -517,7 +522,8 @@ struct SleepMenu: View {
                 Button("End of Song") { player.sleepAtEndOfSong() }
             }
         } label: {
-            IconCircle(systemImage: player.sleepActive ? "moon.zzz.fill" : "moon.zzz", on: player.sleepActive)
+            Label("Sleep Timer", systemImage: player.sleepActive ? "moon.zzz.fill" : "moon.zzz")
+            if player.sleepActive { Text(status) }
         }
         .menuOrder(.fixed)
     }
