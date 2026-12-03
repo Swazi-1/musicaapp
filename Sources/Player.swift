@@ -28,7 +28,8 @@ enum SortMode: String, CaseIterable, Identifiable {
 enum Artwork {
     nonisolated(unsafe) private static let cache: NSCache<NSString, AnyObject> = {
         let c = NSCache<NSString, AnyObject>()
-        c.countLimit = 400
+        c.countLimit = 1000
+        c.totalCostLimit = 48 << 20 // ~48 MB of decoded art, so background playback stays light
         return c
     }()
     static let defaultBackground = Color(white: 0.18)
@@ -44,7 +45,10 @@ enum Artwork {
     static func load(_ url: URL, px: CGFloat) async -> UIImage? {
         if let hit = cached(url, px: px) { return hit }
         let img = await decode(url, px: px)
-        cache.setObject((img as AnyObject?) ?? NSNull(), forKey: key(url, px))
+        // A cancelled load (row scrolled away) isn't "no art": don't remember it.
+        if img == nil, Task.isCancelled { return nil }
+        let cost = img?.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+        cache.setObject((img as AnyObject?) ?? NSNull(), forKey: key(url, px), cost: cost)
         return img
     }
 
@@ -137,12 +141,18 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var lockArt: MPMediaItemArtwork?
     @ObservationIgnored private var sleepTask: Task<Void, Never>?
     @ObservationIgnored private var reloading = false
+    @ObservationIgnored private var reloadAgain = false
+    @ObservationIgnored private var resumeAfterInterruption = false
     @ObservationIgnored private let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "caf"]
 
     var time: TimeInterval { audio?.currentTime ?? 0 }
     var duration: TimeInterval { audio?.duration ?? 0 }
     var sleepActive: Bool { sleepEnd != nil || sleepAfterSong }
+    var sleepStatus: String? {
+        if let end = sleepEnd { return "Stops at \(end.formatted(date: .omitted, time: .shortened))" }
+        return sleepAfterSong ? "Stops after this song" : nil
+    }
     private var order: [Track] { shuffle ? shuffled : tracks }
 
     /// What plays after the queue (wraps around when repeating all). Capped so huge libraries stay fast.
@@ -175,18 +185,33 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// Lists the folder off the main thread and only reads tags for files it hasn't seen before.
     func reload() async {
-        guard !reloading else { return }
+        // One at a time; a request that arrives meanwhile (like "Open with Tunes" at launch) runs right after.
+        guard !reloading else { reloadAgain = true; return }
         reloading = true
         defer { reloading = false }
+        repeat {
+            reloadAgain = false
+            await reloadOnce()
+        } while reloadAgain
+    }
+
+    private func reloadOnce() async {
         let d = dir
         let urls = await Task.detached(priority: .utility) { Self.audioFiles(in: d) }.value
         let known = Dictionary(tracks.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
         var list = urls.compactMap { known[$0] }
         let fresh = urls.filter { known[$0] == nil }
         if !fresh.isEmpty {
+            // At most 8 files at once, so importing hundreds of songs doesn't spike memory.
             list += await withTaskGroup(of: Track.self) { group in
-                for u in fresh { group.addTask { await Self.load(u) } }
-                return await group.reduce(into: [Track]()) { $0.append($1) }
+                var pending = fresh.makeIterator()
+                for _ in 0..<8 { if let u = pending.next() { group.addTask { await Self.load(u) } } }
+                var out: [Track] = []
+                while let t = await group.next() {
+                    out.append(t)
+                    if let u = pending.next() { group.addTask { await Self.load(u) } }
+                }
+                return out
             }
         }
         list.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
@@ -423,13 +448,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         audio?.volume = 1
         guard let m = minutes else { return }
         let total = Double(m * 60)
-        sleepEnd = .now.addingTimeInterval(total)
+        let end = Date.now.addingTimeInterval(total)
+        sleepEnd = end
         sleepTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(total - 6))
-            guard !Task.isCancelled else { return }
-            self?.audio?.setVolume(0, fadeDuration: 6)
-            try? await Task.sleep(for: .seconds(6))
             guard !Task.isCancelled, let self else { return }
+            // Woke up long after the end (app was suspended while paused): the timer already ran out.
+            guard Date.now < end.addingTimeInterval(20) else { self.sleepEnd = nil; return }
+            self.audio?.setVolume(0, fadeDuration: 6)
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
             self.resume(false)
             self.audio?.volume = 1
             self.sleepEnd = nil
@@ -497,9 +525,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             Task { @MainActor in
                 guard let self else { return }
                 if began {
+                    self.resumeAfterInterruption = self.isPlaying
                     self.isPlaying = false
                     self.updateNowPlaying()
-                } else if shouldResume {
+                } else if shouldResume, self.resumeAfterInterruption {
+                    self.resumeAfterInterruption = false
                     self.resume(true)
                 }
             }

@@ -17,6 +17,7 @@ struct RootView: View {
     @Environment(Player.self) private var player
     @Environment(\.scenePhase) private var phase
     @State private var showNow = false
+    @State private var query = ""
 
     var body: some View {
         TabView {
@@ -24,9 +25,12 @@ struct RootView: View {
                 NavigationStack { LibraryView() }
             }
             Tab(role: .search) {
-                NavigationStack { SearchView() }
+                NavigationStack { SearchView(query: query) }
             }
         }
+        // Apple's search-tab pattern: the field lives in the tab bar and opens when you pick the tab.
+        .searchable(text: $query, prompt: "Songs, artists")
+        .tabViewSearchActivation(.searchTabSelection)
         .tabBarMinimizeBehavior(.onScrollDown)
         .tabViewBottomAccessory(isEnabled: player.current != nil) {
             MiniPlayer()
@@ -73,7 +77,7 @@ struct LibraryView: View {
         let list = songs
         SongList(tracks: list, empty: player.tracks.isEmpty ? .library : .favorites)
             .navigationTitle("Songs")
-            .navigationSubtitle(list.count == 1 ? "1 song" : "\(list.count) songs")
+            .navigationSubtitle(list.isEmpty ? "" : list.count == 1 ? "1 song" : "\(list.count) songs")
             .toolbar {
                 ToolbarItem {
                     Menu {
@@ -99,7 +103,7 @@ struct LibraryView: View {
 
 struct SearchView: View {
     @Environment(Player.self) private var player
-    @State private var query = ""
+    let query: String
 
     var body: some View {
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -109,7 +113,6 @@ struct SearchView: View {
         }
         SongList(tracks: results, empty: player.tracks.isEmpty ? .library : .search)
             .navigationTitle("Search")
-            .searchable(text: $query, prompt: "Songs, artists")
     }
 }
 
@@ -125,7 +128,9 @@ struct SongList: View {
         List(tracks) { t in
             TrackRow(track: t)
                 .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 8))
+                .listRowSeparator(t.id == tracks.first?.id ? .hidden : .automatic, edges: .top)
                 .contextMenu { TrackActions(track: t) }
+                .tint(.primary) // white menu icons, like Apple Music
                 // Swipe right = Play Next, like Apple Music. A full swipe triggers it straight away.
                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
                     Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
@@ -174,8 +179,19 @@ struct TrackActions: View {
             Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star") { player.toggleFavorite(track) }
             ShareLink(item: track.url) { Label("Share Song", systemImage: "square.and.arrow.up") }
         }
-        Section {
-            Button("Delete from Library", systemImage: "trash", role: .destructive) { player.pendingDelete = track }
+        Section { DeleteSongButton(track: track) }
+    }
+}
+
+/// Menus paint every icon with the tint, so the trash comes pre-colored red to match its red text.
+struct DeleteSongButton: View {
+    @Environment(Player.self) private var player
+    let track: Track
+    private static let trash = UIImage(systemName: "trash")?.withTintColor(.systemRed, renderingMode: .alwaysOriginal) ?? UIImage()
+
+    var body: some View {
+        Button(role: .destructive) { player.pendingDelete = track } label: {
+            Label { Text("Delete from Library") } icon: { Image(uiImage: Self.trash) }
         }
     }
 }
@@ -285,7 +301,9 @@ struct ArtworkView: View {
         .clipShape(.rect(cornerRadius: radius))
         .task(id: url) {
             guard let url, Artwork.cached(url, px: px) == nil else { return }
-            img = await Artwork.load(url, px: px)
+            let loaded = await Artwork.load(url, px: px)
+            guard !Task.isCancelled else { return }
+            img = loaded
             loadedURL = url
         }
     }
@@ -333,6 +351,7 @@ struct NowPlayingView: View {
     @Environment(Player.self) private var player
     @Environment(\.dismiss) private var dismiss
     @State private var showQueue = false
+    @State private var showSleep = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -387,9 +406,10 @@ struct NowPlayingView: View {
             .lineLimit(1)
             Spacer(minLength: 0)
             if player.sleepActive {
-                Image(systemName: "moon.zzz.fill")
+                Button("Sleep Timer", systemImage: "moon.zzz.fill") { showSleep = true }
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.6))
+                    .frame(width: 28, height: 32)
                     .transition(.scale.combined(with: .opacity))
             }
             if let t = player.current {
@@ -397,20 +417,40 @@ struct NowPlayingView: View {
                 Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.fill" : "star") { player.toggleFavorite(t) }
                     .symbolEffect(.bounce, value: fav)
                     .frame(width: 32, height: 32)
+                // Only what makes sense for the song that's already playing.
                 Menu {
-                    TrackActions(track: t)
-                    Section { SleepMenu() }
+                    Section {
+                        ShareLink(item: t.url) { Label("Share Song", systemImage: "square.and.arrow.up") }
+                        Button { showSleep = true } label: {
+                            Label("Sleep Timer", systemImage: "moon.zzz")
+                            if let s = player.sleepStatus { Text(s) }
+                        }
+                    }
+                    Section { DeleteSongButton(track: t) }
                 } label: {
                     Image(systemName: "ellipsis")
                         .frame(width: 32, height: 32)
                         .background(.white.opacity(0.14), in: .circle)
                 }
                 .menuOrder(.fixed)
+                .tint(.primary)
             }
         }
         .labelStyle(.iconOnly)
         .font(.title3)
         .buttonStyle(.plain)
+        .animation(.snappy, value: player.sleepActive)
+        .confirmationDialog("Sleep Timer", isPresented: $showSleep, titleVisibility: .visible) {
+            ForEach([15, 30, 45, 60], id: \.self) { m in
+                Button(m == 60 ? "1 Hour" : "\(m) Minutes") { player.setSleepTimer(minutes: m) }
+            }
+            Button("End of Song") { player.sleepAtEndOfSong() }
+            if player.sleepActive {
+                Button("Turn Off Timer", role: .destructive) { player.setSleepTimer(minutes: nil) }
+            }
+        } message: {
+            Text(player.sleepStatus ?? "The music fades out, then pauses.")
+        }
     }
 
     private var transport: some View {
@@ -506,34 +546,6 @@ struct QueueRow: View {
     }
 }
 
-/// Sleep timer submenu in the full player's ⋯ menu. The music fades out, then pauses.
-struct SleepMenu: View {
-    @Environment(Player.self) private var player
-
-    var body: some View {
-        Menu {
-            Section(status) {
-                if player.sleepActive {
-                    Button("Turn Off Timer", systemImage: "xmark") { player.setSleepTimer(minutes: nil) }
-                }
-                ForEach([15, 30, 45, 60], id: \.self) { m in
-                    Button(m == 60 ? "1 Hour" : "\(m) Minutes") { player.setSleepTimer(minutes: m) }
-                }
-                Button("End of Song") { player.sleepAtEndOfSong() }
-            }
-        } label: {
-            Label("Sleep Timer", systemImage: player.sleepActive ? "moon.zzz.fill" : "moon.zzz")
-            if player.sleepActive { Text(status) }
-        }
-        .menuOrder(.fixed)
-    }
-
-    private var status: String {
-        if let end = player.sleepEnd { return "Stops at \(end.formatted(date: .omitted, time: .shortened))" }
-        return player.sleepAfterSong ? "Stops after this song" : "Sleep Timer"
-    }
-}
-
 /// Thin bar that grows while you drag it. Absolute: jumps to where you touch.
 /// Relative: moves from where it was by how far you drag, so you can grab it anywhere.
 struct SliderBar: View {
@@ -605,13 +617,13 @@ struct ScrubBar: View {
 /// Our own bar drives the real system volume through a hidden MPVolumeView,
 /// which also keeps the volume pop-up from covering the player.
 struct VolumeBar: View {
-    @State private var volume = Double(AVAudioSession.sharedInstance().outputVolume)
+    @State private var volume: Double?
     @State private var host = VolumeHost()
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "speaker.fill")
-            SliderBar(value: volume, relative: true) { v in
+            SliderBar(value: volume ?? Double(AVAudioSession.sharedInstance().outputVolume), relative: true) { v in
                 volume = v
                 host.set(Float(v))
             }
@@ -657,7 +669,7 @@ struct IconCircle: View {
     var body: some View {
         Image(systemName: systemImage)
             .font(.title3.weight(.semibold))
-            .foregroundStyle(.white.opacity(on ? 1 : 0.5))
+            .foregroundStyle(.white.opacity(on ? 1 : 0.6))
             .frame(width: 44, height: 44)
             .background(.white.opacity(on ? 0.2 : 0), in: .circle)
             .contentShape(.circle)
@@ -699,7 +711,7 @@ struct PressStyle: ButtonStyle {
 struct RoutePicker: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let v = AVRoutePickerView()
-        v.tintColor = .white
+        v.tintColor = UIColor.white.withAlphaComponent(0.6)
         v.activeTintColor = .systemPink
         v.prioritizesVideoDevices = false
         return v
