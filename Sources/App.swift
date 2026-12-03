@@ -152,7 +152,7 @@ struct SongList: View {
                 switch empty {
                 case .library:
                     ContentUnavailableView("No music yet", systemImage: "music.note",
-                                           description: Text("Tap + to add songs from Files, or use “Open with Tunes” from AirDrop."))
+                                           description: Text("Tap + to add songs from Files, or use “Open with Pulse” from AirDrop."))
                 case .favorites:
                     ContentUnavailableView("No favorites yet", systemImage: "star",
                                            description: Text("Tap the star in the player, or a song's ⋯ menu, to add it here."))
