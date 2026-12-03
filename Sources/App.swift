@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import MediaPlayer
 import SwiftUI
 import UniformTypeIdentifiers
@@ -15,7 +16,6 @@ struct RootView: View {
     @Environment(Player.self) private var player
     @State private var showNow = false
     @State private var query = ""
-    @Namespace private var ns
 
     private var results: [Track] {
         query.isEmpty ? player.tracks : player.tracks.filter {
@@ -41,11 +41,8 @@ struct RootView: View {
             MiniPlayer()
                 .contentShape(.rect)
                 .onTapGesture { showNow = true }
-                .matchedTransitionSource(id: "now", in: ns)
         }
-        .sheet(isPresented: $showNow) {
-            NowPlayingView().navigationTransition(.zoom(sourceID: "now", in: ns))
-        }
+        .sheet(isPresented: $showNow) { NowPlayingView() }
     }
 }
 
@@ -58,10 +55,16 @@ struct SongsView: View {
     var body: some View {
         List {
             ForEach(tracks) { t in
-                Button { player.play(t) } label: {
-                    TrackRow(track: t, active: player.current == t, playing: player.isPlaying, favorite: player.isFavorite(t))
-                }
-                .listRowSeparator(.hidden)
+                let fav = player.isFavorite(t)
+                TrackRow(track: t, active: player.current == t, playing: player.isPlaying, favorite: fav)
+                    .contentShape(.rect)
+                    .onTapGesture { player.play(t) }
+                    .contextMenu { TrackActions(track: t) }
+                    .swipeActions(edge: .leading) {
+                        Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star.fill") { player.toggleFavorite(t) }
+                            .tint(.orange)
+                    }
+                    .listRowSeparator(.hidden)
             }
             .onDelete { idx in idx.map { tracks[$0] }.forEach(player.delete) }
         }
@@ -87,25 +90,55 @@ struct SongsView: View {
     }
 }
 
+/// The same actions in the row's ⋯ menu, its long-press menu and the full player's ⋯ menu.
+struct TrackActions: View {
+    @Environment(Player.self) private var player
+    let track: Track
+
+    var body: some View {
+        let fav = player.isFavorite(track)
+        Button("Play", systemImage: "play") { player.play(track) }
+        Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star") { player.toggleFavorite(track) }
+        ShareLink(item: track.url) { Label("Share Song", systemImage: "square.and.arrow.up") }
+        Divider()
+        Button("Delete from Library", systemImage: "trash", role: .destructive) { player.delete(track) }
+    }
+}
+
 struct TrackRow: View {
     let track: Track, active: Bool, playing: Bool, favorite: Bool
+
     var body: some View {
-        HStack(spacing: 12) {
-            ArtworkView(url: track.url, size: 48, radius: 8)
+        HStack(spacing: 10) {
+            Image(systemName: "star.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+                .opacity(favorite ? 1 : 0)
+                .frame(width: 10)
+            ArtworkView(url: track.url, size: 50, radius: 6)
+                .overlay {
+                    if active {
+                        RoundedRectangle(cornerRadius: 6).fill(.black.opacity(0.35))
+                        Image(systemName: "waveform")
+                            .symbolEffect(.variableColor.iterative, isActive: playing)
+                            .foregroundStyle(.white)
+                    }
+                }
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title).foregroundStyle(active ? Color.accentColor : .primary)
+                Text(track.title)
                 if !track.artist.isEmpty { Text(track.artist).font(.subheadline).foregroundStyle(.secondary) }
             }
             .lineLimit(1)
             Spacer(minLength: 0)
-            if favorite { Image(systemName: "star.fill").font(.caption).foregroundStyle(.secondary) }
-            if active {
-                Image(systemName: "waveform")
-                    .symbolEffect(.variableColor.iterative, isActive: playing)
-                    .foregroundStyle(Color.accentColor)
+            Menu {
+                TrackActions(track: track)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, height: 44)
+                    .contentShape(.rect)
             }
         }
-        .contentShape(.rect)
     }
 }
 
@@ -182,10 +215,10 @@ struct NowPlayingView: View {
             cover
             Spacer(minLength: 20)
             titleRow
-            ScrubBar().padding(.top, 22)
-            transport.padding(.vertical, 30)
-            volume
-            bottomRow.padding(.top, 26).padding(.bottom, 8)
+            ScrubBar().padding(.top, 18)
+            transport.padding(.vertical, 26)
+            VolumeBar()
+            bottomRow.padding(.top, 22).padding(.bottom, 8)
         }
         .padding(.horizontal, 30)
         .foregroundStyle(.white)
@@ -195,6 +228,9 @@ struct NowPlayingView: View {
             LinearGradient(colors: [player.background, player.background.mix(with: .black, by: 0.45)],
                            startPoint: .top, endPoint: .bottom)
                 .animation(.easeInOut(duration: 0.6), value: player.background)
+        }
+        .onChange(of: player.current) { _, now in
+            if now == nil { dismiss() }
         }
     }
 
@@ -229,11 +265,7 @@ struct NowPlayingView: View {
                     .symbolEffect(.bounce, value: fav)
                     .frame(width: 32, height: 32)
                 Menu {
-                    Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star") { player.toggleFavorite(t) }
-                    Button("Delete from Library", systemImage: "trash", role: .destructive) {
-                        dismiss()
-                        player.delete(t)
-                    }
+                    TrackActions(track: t)
                 } label: {
                     Image(systemName: "ellipsis")
                         .frame(width: 32, height: 32)
@@ -260,67 +292,68 @@ struct NowPlayingView: View {
         .buttonStyle(PressStyle())
     }
 
-    private var volume: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "speaker.fill")
-            VolumeSlider().frame(height: 34)
-            Image(systemName: "speaker.wave.3.fill")
-        }
-        .font(.caption)
-        .foregroundStyle(.white.opacity(0.55))
-    }
-
     private var bottomRow: some View {
         HStack {
-            Button("Shuffle", systemImage: "shuffle") { player.shuffle.toggle() }
-                .foregroundStyle(.white.opacity(player.shuffle ? 1 : 0.5))
-                .background(player.shuffle ? .white.opacity(0.18) : .clear, in: .circle)
+            ToggleIcon(systemImage: "shuffle", on: player.shuffle) { player.shuffle.toggle() }
                 .frame(maxWidth: .infinity)
-            RoutePicker().frame(width: 40, height: 40).frame(maxWidth: .infinity)
-            Button("Repeat", systemImage: player.repeatMode.icon) { player.cycleRepeat() }
-                .foregroundStyle(.white.opacity(player.repeatMode == .off ? 0.5 : 1))
-                .background(player.repeatMode == .off ? .clear : .white.opacity(0.18), in: .circle)
-                .contentTransition(.symbolEffect(.replace))
+            RoutePicker().frame(width: 44, height: 44).frame(maxWidth: .infinity)
+            ToggleIcon(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) { player.cycleRepeat() }
                 .frame(maxWidth: .infinity)
         }
-        .labelStyle(.iconOnly)
-        .buttonStyle(.plain)
-        .font(.title3)
-        .frame(height: 40)
-        .buttonBorderShape(.circle)
-        .controlSize(.large)
     }
 }
 
-/// Thin progress bar that grows while you drag it, like the system player.
-/// Redraws twice a second at most, and not at all while paused.
-struct ScrubBar: View {
-    @Environment(Player.self) private var player
-    @State private var drag: Double?
+/// Thin bar that grows while you drag it. Absolute: jumps to where you touch.
+/// Relative: moves from where it was by how far you drag, so you can grab it anywhere.
+struct SliderBar: View {
+    let value: Double
+    var relative = false
+    let onChange: (Double) -> Void
+    var onEnd: (Double) -> Void = { _ in }
+    @State private var start: Double?
+    @State private var live: Double?
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.5, paused: !player.isPlaying || drag != nil)) { _ in
-            let dur = max(player.duration, 0.01)
-            let frac = min(max(drag ?? player.time / dur, 0), 1)
-            VStack(spacing: 8) {
-                GeometryReader { g in
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(.white.opacity(0.22))
-                        Rectangle().fill(.white.opacity(drag == nil ? 0.7 : 1)).frame(width: g.size.width * frac)
-                    }
-                    .frame(height: drag == nil ? 7 : 12)
-                    .clipShape(.capsule)
-                    .frame(maxHeight: .infinity)
-                    .contentShape(.rect)
-                    .gesture(DragGesture(minimumDistance: 0)
-                        .onChanged { v in drag = min(max(v.location.x / g.size.width, 0), 1) }
-                        .onEnded { _ in
-                            if let d = drag { player.seek(d * dur) }
-                            drag = nil
-                        })
+        GeometryReader { g in
+            let w = max(g.size.width, 1)
+            ZStack(alignment: .leading) {
+                Rectangle().fill(.white.opacity(0.22))
+                Rectangle().fill(.white.opacity(live == nil ? 0.7 : 1)).frame(width: w * min(max(live ?? value, 0), 1))
+            }
+            .frame(height: live == nil ? 7 : 12)
+            .clipShape(.capsule)
+            .frame(maxHeight: .infinity)
+            .contentShape(.rect)
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in
+                    let s = start ?? (relative ? value : v.startLocation.x / w)
+                    start = s
+                    let n = min(max(s + v.translation.width / w, 0), 1)
+                    live = n
+                    onChange(n)
                 }
-                .frame(height: 20)
-                .animation(.spring(duration: 0.25), value: drag == nil)
+                .onEnded { _ in
+                    if let live { onEnd(live) }
+                    start = nil
+                    live = nil
+                })
+        }
+        .frame(height: 28)
+        .animation(.spring(duration: 0.25), value: live == nil)
+    }
+}
+
+/// Song progress. Redraws twice a second at most, and not at all while paused or dragging.
+struct ScrubBar: View {
+    @Environment(Player.self) private var player
+    @State private var scrub: Double?
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.5, paused: !player.isPlaying || scrub != nil)) { _ in
+            let dur = max(player.duration, 0.01)
+            let frac = min(max(scrub ?? player.time / dur, 0), 1)
+            VStack(spacing: 4) {
+                SliderBar(value: frac, onChange: { scrub = $0 }, onEnd: { player.seek($0 * dur); scrub = nil })
                 HStack {
                     Text(fmt(frac * dur))
                     Spacer()
@@ -338,6 +371,73 @@ struct ScrubBar: View {
     }
 }
 
+/// Our own bar drives the real system volume through a hidden MPVolumeView,
+/// which also keeps the volume pop-up from covering the player.
+struct VolumeBar: View {
+    @State private var volume = Double(AVAudioSession.sharedInstance().outputVolume)
+    @State private var host = VolumeHost()
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "speaker.fill")
+            SliderBar(value: volume, relative: true) { v in
+                volume = v
+                host.set(Float(v))
+            }
+            Image(systemName: "speaker.wave.3.fill")
+        }
+        .font(.caption)
+        .foregroundStyle(.white.opacity(0.55))
+        .background { HiddenVolumeView(host: host).frame(width: 1, height: 1).opacity(0.01) }
+        .onReceive(AVAudioSession.sharedInstance().publisher(for: \.outputVolume)) { volume = Double($0) }
+    }
+}
+
+final class VolumeHost {
+    weak var view: MPVolumeView?
+    func set(_ v: Float) {
+        (view?.subviews.first { $0 is UISlider } as? UISlider)?.value = v
+    }
+}
+
+struct HiddenVolumeView: UIViewRepresentable {
+    let host: VolumeHost
+    func makeUIView(context: Context) -> MPVolumeView {
+        let v = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        host.view = v
+        return v
+    }
+    func updateUIView(_ v: MPVolumeView, context: Context) {}
+}
+
+/// Shuffle / repeat: dim when off, white with a full-size soft circle when on. No flicker on tap.
+struct ToggleIcon: View {
+    let systemImage: String
+    let on: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.white.opacity(on ? 1 : 0.5))
+                .frame(width: 44, height: 44)
+                .background(.white.opacity(on ? 0.2 : 0), in: .circle)
+                .contentShape(.circle)
+        }
+        .buttonStyle(ScaleStyle())
+        .animation(.snappy(duration: 0.2), value: on)
+    }
+}
+
+struct ScaleStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .animation(.spring(duration: 0.2), value: configuration.isPressed)
+    }
+}
+
 /// Big plain icon buttons that dip and get a soft circle when pressed.
 struct PressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -348,17 +448,6 @@ struct PressStyle: ButtonStyle {
             .animation(.spring(duration: 0.2), value: configuration.isPressed)
             .frame(maxWidth: .infinity)
     }
-}
-
-/// The system volume slider (moves the real device volume), drawn without a thumb.
-struct VolumeSlider: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView {
-        let v = MPVolumeView(frame: .zero)
-        v.setVolumeThumbImage(UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }, for: .normal)
-        v.tintColor = .white
-        return v
-    }
-    func updateUIView(_ v: MPVolumeView, context: Context) {}
 }
 
 /// Apple's AirPlay / Bluetooth output picker.
