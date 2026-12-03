@@ -8,22 +8,26 @@ jobs:
   build:
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Generate Xcode project
         run: brew install xcodegen && xcodegen generate
       - name: Build (unsigned)
+        shell: bash
         run: |
+          set -o pipefail
+          xcodebuild -version
           xcodebuild -project MusicPlayer.xcodeproj -scheme MusicPlayer \
             -configuration Release -sdk iphoneos -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build | tail -n 30
-          test -d build/Build/Products/Release-iphoneos/MusicPlayer.app
+            build > build.log 2>&1 || { grep -E "error:" build.log | sort -u | head -20 | sed 's/^/::error::/'; tail -n 40 build.log; exit 1; }
+          test -f build/Build/Products/Release-iphoneos/MusicPlayer.app/MusicPlayer
       - name: Package IPA
         run: |
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/MusicPlayer.app Payload/
           zip -qry MusicPlayer-unsigned.ipa Payload
-      - uses: actions/upload-artifact@v4
+          ls -lh MusicPlayer-unsigned.ipa
+      - uses: actions/upload-artifact@v5
         with:
           name: MusicPlayer-ipa
           path: MusicPlayer-unsigned.ipa
