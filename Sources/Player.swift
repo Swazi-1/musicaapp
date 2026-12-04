@@ -461,7 +461,15 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// Files that can't be added are named in `importNotice` instead of vanishing without a word.
     func importFiles(_ urls: [URL]) async {
         let d = dir
-        let skipped = await Task.detached(priority: .userInitiated) { Self.copyIn(urls, to: d) }.value
+        let (skipped, replaced) = await Task.detached(priority: .userInitiated) { Self.copyIn(urls, to: d) }.value
+        if !replaced.isEmpty {
+            // A new version of a song: its cover and lyrics are read again (it keeps its place, plays and favorite).
+            Artwork.forget(replaced.map { dir.appendingPathComponent($0, isDirectory: false) })
+            if let c = current, replaced.contains(c.url.lastPathComponent) {
+                lyricsFor = nil
+                loadLyrics(c, duration: duration)
+            }
+        }
         await reload()
         guard !skipped.isEmpty else { return }
         let kinds = "Pulse plays MP3, AAC (M4A, M4B), WAV, AIFF, FLAC and CAF files."
@@ -479,15 +487,17 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }.value
     }
 
-    /// Returns the names of the files that couldn't be added.
-    nonisolated private static func copyIn(_ urls: [URL], to dir: URL) -> [String] {
+    /// Returns the names of the files that couldn't be added, and of the songs replaced by a new version.
+    nonisolated private static func copyIn(_ urls: [URL], to dir: URL) -> (skipped: [String], replaced: [String]) {
         let fm = FileManager.default
         // AirDrop / share sheet copies land in an "Inbox" folder inside the app (Documents/Inbox or tmp/…-Inbox):
         // move those (no second copy left behind). Anything else (Files, iCloud Drive) is copied, the original stays.
         let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
         var inboxes = Set<URL>()
         var skipped: [String] = []
+        var replaced: [String] = []
         func size(_ u: URL) -> Int { (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1 }
+        func length(_ u: URL) -> TimeInterval? { (try? AVAudioPlayer(contentsOf: u))?.duration }
         for u in urls {
             let ok = u.startAccessingSecurityScopedResource()
             defer { if ok { u.stopAccessingSecurityScopedResource() } }
@@ -510,15 +520,31 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             }
             let base = u.deletingPathExtension().lastPathComponent, ext = u.pathExtension
             var dest = dir.appendingPathComponent(u.lastPathComponent, isDirectory: false)
-            var n = 1, dup = false
+            var n = 1, dup = false, update = false
             while fm.fileExists(atPath: dest.path) {
-                // Same name and same size = already in the library. Same name, different song = "Name 2.mp3".
+                // Same name and same size = already in the library. Same name and length but another size = a new
+                // version of that song (lyrics or a cover added to its tags). Same name, different song = "Name 2.mp3".
                 if dest.resolvingSymlinksInPath().path == src.path || size(dest) == size(src) { dup = true; break }
+                if let a = length(dest), let b = length(src), abs(a - b) < 1 { update = true; break }
                 n += 1
                 dest = dir.appendingPathComponent("\(base) \(n).\(ext)", isDirectory: false)
             }
             if dup {
                 if fromInbox { try? fm.removeItem(at: u) }
+                continue
+            }
+            if update {
+                // Swapped in under the old file's name, so its plays, favorite and place in the queue stay.
+                let tmp = dir.appendingPathComponent(".incoming-\(dest.lastPathComponent)", isDirectory: false)
+                do {
+                    try? fm.removeItem(at: tmp)
+                    if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try fm.copyItem(at: u, to: tmp) }
+                    _ = try fm.replaceItemAt(dest, withItemAt: tmp)
+                    replaced.append(dest.lastPathComponent)
+                } catch {
+                    try? fm.removeItem(at: tmp)
+                    skipped.append(u.lastPathComponent)
+                }
                 continue
             }
             do {
@@ -531,7 +557,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         // Don't leave empty "Inbox" folders behind.
         for i in inboxes where (try? fm.contentsOfDirectory(atPath: i.path))?.isEmpty == true { try? fm.removeItem(at: i) }
-        return skipped
+        return (skipped, replaced)
     }
 
     func delete(_ t: Track) {
@@ -900,11 +926,17 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         // (waiting for it flashed the loading spinner at every song change).
         let saved = LyricsStore.saved(key)
         lyrics = saved?.synced.flatMap { Lyrics(synced: $0, key: key) }
-        lyricsLoading = lyrics == nil
-        guard lyricsLoading else { return }
+        lyricsLoading = true
         lyricsTask = Task { [weak self] in
             let embedded = await Player.embeddedLyrics(t.url)
             guard let self, !Task.isCancelled, self.lyricsFor == key else { return }
+            // Timed lyrics inside the file itself (LRC text in its lyrics tag) win: someone put them there on purpose.
+            if let e = embedded, let l = Lyrics(synced: e, key: key, online: false) {
+                self.lyrics = l
+                self.lyricsLoading = false
+                return
+            }
+            if self.lyrics?.synced == true { self.lyricsLoading = false; return }
             if let embedded { self.lyrics = Lyrics(plain: embedded, key: key, online: false) }
             var s = saved
             // Not asked yet, or LRCLIB had nothing a week ago (it keeps growing): ask.

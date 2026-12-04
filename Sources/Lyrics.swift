@@ -18,7 +18,8 @@ struct Lyrics: Sendable {
     let online: Bool
     var synced: Bool { text == nil }
 
-    init?(synced lrc: String, key: String) {
+    /// `online` false = timed lyrics from inside the song file itself (no LRCLIB credit).
+    init?(synced lrc: String, key: String, online: Bool = true) {
         let parsed = Self.parse(lrc)
         guard let first = parsed.first(where: { !$0.text.isEmpty }) else { return nil }
         var lines: [LyricLine] = []
@@ -32,10 +33,10 @@ struct Lyrics: Sendable {
             }
             lines.append(LyricLine(id: lines.count, time: p.time, text: p.text))
         }
-        self.key = key + "|s"
+        self.key = key + (online ? "|s" : "|e")
         self.lines = lines
         text = nil
-        online = true
+        self.online = online
     }
 
     init?(plain: String, key: String, online: Bool) {
