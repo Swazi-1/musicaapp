@@ -821,11 +821,32 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// Bumped on every seek so the paused progress bar redraws (its timer is stopped while paused).
     private(set) var seekCount = 0
 
+    @ObservationIgnored private var seekID = 0
+
     func seek(_ t: TimeInterval) {
-        audio?.currentTime = t
+        guard let a = audio else { return }
+        let target = min(max(0, t), max(0, a.duration - 0.5))
+        // AVAudioPlayer can drop a jump made while it plays and snap back to where it was a moment later.
+        // Pausing around the jump makes it stick; a check shortly after redoes it once if it still didn't.
+        let wasPlaying = a.isPlaying
+        if wasPlaying { a.pause() }
+        a.currentTime = target
+        if wasPlaying { a.play() }
         seekCount &+= 1
+        seekID &+= 1
         planGapless()
         updateNowPlaying()
+        guard wasPlaying else { return }
+        let id = seekID, asked = Date.now
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, self.seekID == id, self.audio === a, a.isPlaying else { return }
+            let expected = target + Date.now.timeIntervalSince(asked)
+            guard abs(a.currentTime - expected) > 2, expected < a.duration - 1 else { return }
+            a.currentTime = expected
+            self.seekCount &+= 1
+            self.updateNowPlaying()
+        }
     }
 
     func toggleShuffle() {
@@ -967,7 +988,20 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         anchor = t
         // With shuffle on, the restored song goes first so the rest of the library still plays after it.
         if shuffle { reshuffle(first: t) }
-        start(t, autoplay: false, at: UserDefaults.standard.double(forKey: "lastTime"))
+        guard start(t, autoplay: false, at: UserDefaults.standard.double(forKey: "lastTime")), let a = audio else { return }
+        // Nothing else playing: get the audio hardware and this song ready now, so the first tap on play is instant.
+        // With other music playing, leave it alone (turning the session on would stop it).
+        guard !AVAudioSession.sharedInstance().isOtherAudioPlaying else { return }
+        let id = ObjectIdentifier(a)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            try? AVAudioSession.sharedInstance().setActive(true)
+            await self?.prepareRestored(id)
+        }
+    }
+
+    private func prepareRestored(_ id: ObjectIdentifier) {
+        guard let a = audio, ObjectIdentifier(a) == id, !a.isPlaying else { return }
+        a.prepareToPlay()
     }
 
     // MARK: Lock screen / Control Center

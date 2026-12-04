@@ -181,7 +181,9 @@ struct LibraryView: View {
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Songs, artists")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
+                    // White like Apple Music's bar icons; only + keeps the accent color.
                     Button("Settings", systemImage: "gearshape") { showSettings = true }
+                        .tint(.primary)
                 }
                 ToolbarItem {
                     Menu {
@@ -197,6 +199,7 @@ struct LibraryView: View {
                         Label("Sort and Filter", systemImage: favoritesOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
                     }
                     .menuOrder(.fixed)
+                    .tint(.primary)
                 }
                 ToolbarSpacer(.fixed)
                 ToolbarItem {
@@ -443,17 +446,19 @@ struct SongList: View {
         List {
             // Apple Music's Play / Shuffle buttons. They play exactly the songs shown (favorites only, search, sort).
             if !tracks.isEmpty {
-                HStack(spacing: 14) {
+                HStack(spacing: 16) {
                     Button { Haptic.tap(.medium); player.playAll(tracks, shuffled: false) } label: { BigButtonLabel(title: "Play", icon: "play.fill") }
                     Button { Haptic.tap(.medium); player.playAll(tracks, shuffled: true) } label: { BigButtonLabel(title: "Shuffle", icon: "shuffle") }
                 }
                 .buttonStyle(RowPressStyle())
-                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
+                // Same side margins as the covers below, and Apple Music's gap before the first song.
+                .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 22, trailing: 20))
                 .listRowSeparator(.hidden)
             }
             ForEach(tracks) { t in
                 TrackRow(track: t, list: tracks)
-                    .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 8))
+                    // Apple Music's 56 pt rows: 48 pt cover 20 pt from the edge, ⋯ 34 pt from the other edge.
+                    .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 14))
                     .listRowSeparator(t.id == tracks.first?.id ? .hidden : .automatic, edges: .top)
                     .contextMenu { TrackActions(track: t) }
                     .tint(.primary) // white menu icons, like Apple Music
@@ -489,15 +494,16 @@ struct SongList: View {
         }
     }
 
+    /// Apple Music's: a dark gray capsule with a white icon and title.
     struct BigButtonLabel: View {
         let title: String, icon: String
         var body: some View {
             Label(title, systemImage: icon)
                 .font(.headline)
-                .foregroundStyle(.pink)
+                .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, minHeight: 48)
-                .background(Color(.secondarySystemFill), in: .rect(cornerRadius: 12))
-                .contentShape(.rect)
+                .background(Color(.secondarySystemBackground), in: .capsule)
+                .contentShape(.capsule)
         }
     }
 
@@ -579,7 +585,7 @@ struct TrackRow: View {
     var list: [Track]? = nil
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Image(systemName: "star.fill")
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
@@ -587,11 +593,12 @@ struct TrackRow: View {
                 .frame(width: 12)
             Button { if !MenuGuard.swallowTap() { player.play(track, in: list) } } label: {
                 HStack(spacing: 12) {
-                    ArtworkView(url: track.url, size: 50, radius: 6)
+                    ArtworkView(url: track.url, size: 48, radius: 5)
                         .overlay { if player.current == track { PlayingBadge() } }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(track.title).foregroundStyle(.primary)
-                        if !track.artist.isEmpty { Text(track.artist).font(.subheadline).foregroundStyle(.secondary) }
+                    // Title and artist sit close together, like Apple Music.
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(track.title).font(.body.leading(.tight)).foregroundStyle(.primary)
+                        if !track.artist.isEmpty { Text(track.artist).font(.subheadline.leading(.tight)).foregroundStyle(.secondary) }
                     }
                     .lineLimit(1)
                     Spacer(minLength: 0)
@@ -625,20 +632,21 @@ struct PlayingBadge: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.45)
+            Color.black.opacity(0.4)
             // Bars follow the song's actual loudness, ~12 times a second, only while playing and visible.
             TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !player.isPlaying || covered)) { _ in
                 let lv = player.meter()
-                // Apple Music style: 5 thin bars, bass on the left, treble on the right.
-                HStack(spacing: 2.5) {
+                // Small and centered like the lock screen's wave: 5 thin bars, bass on the left, treble on the right.
+                HStack(spacing: 2) {
                     ForEach(0..<5, id: \.self) { i in
-                        Capsule().fill(.white.opacity(0.8)).frame(width: 2.5, height: 3 + 19 * CGFloat(lv[i]))
+                        Capsule().fill(.white.opacity(0.9)).frame(width: 2, height: 2 + 12 * CGFloat(lv[i]))
                     }
                 }
+                .frame(height: 14)
                 .animation(.easeOut(duration: 0.12), value: lv)
             }
         }
-        .clipShape(.rect(cornerRadius: 6))
+        .clipShape(.rect(cornerRadius: 5))
     }
 }
 
@@ -802,6 +810,7 @@ struct NowPlayingView: View {
             if !now, !closing { withAnimation(.spring(duration: 0.35)) { drag = 0 } }
         }
         .presentationBackground(.clear)
+        .background(StatusBarOwner())
         .modifier(DeleteConfirm(active: true))
         .onAppear { drag = 0; closing = false }
         .onChange(of: player.current) { _, now in
@@ -962,6 +971,28 @@ struct NowPlayingView: View {
                 .frame(maxWidth: .infinity)
         }
     }
+}
+
+/// The full player owns the status bar while it's open. Otherwise closing the AirPlay / Bluetooth list
+/// hands it to the song list behind for a moment, and the time, Wi-Fi and battery blink off.
+struct StatusBarOwner: UIViewControllerRepresentable {
+    final class Probe: UIViewController {
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            var top: UIViewController = self
+            while let p = top.parent { top = p }
+            guard top.presentingViewController != nil, !top.modalPresentationCapturesStatusBarAppearance else { return }
+            top.modalPresentationCapturesStatusBarAppearance = true
+            top.setNeedsStatusBarAppearanceUpdate()
+        }
+    }
+    func makeUIViewController(context: Context) -> Probe {
+        let p = Probe()
+        p.view.backgroundColor = .clear
+        p.view.isUserInteractionEnabled = false
+        return p
+    }
+    func updateUIViewController(_ vc: Probe, context: Context) {}
 }
 
 struct LyricsView: View {
@@ -1176,8 +1207,14 @@ struct SliderBar: View {
             let w = max(g.size.width, 1)
             ZStack(alignment: .leading) {
                 Rectangle().fill(.white.opacity(0.22))
-                Rectangle().fill(.white.opacity(live == nil ? 0.7 : 1)).frame(width: w * min(max(live ?? value, 0), 1))
-                    .animation(glide && live == nil ? .easeOut(duration: 0.3) : nil, value: value)
+                // Fill and track always get thinner together when you let go (the fill used to snap thin first).
+                // Only the fill's length may glide, for volume button presses.
+                Rectangle().fill(.white.opacity(live == nil ? 0.7 : 1))
+                    .mask(alignment: .leading) {
+                        Rectangle()
+                            .frame(width: w * min(max(live ?? value, 0), 1), height: 40)
+                            .animation(glide && live == nil ? .easeOut(duration: 0.3) : nil, value: value)
+                    }
             }
             // Thin like Apple Music's, fattens while you drag.
             .frame(height: live == nil ? 6 : 11)
@@ -1386,12 +1423,12 @@ struct SettingsView: View {
                         player.logListening()
                         exportDoc = StatsDocument(data: player.stats.exported())
                         exporting = true
-                    } label: { Label("Export Stats", systemImage: "square.and.arrow.up") }
+                    } label: { SettingsLabel(title: "Export Stats", icon: "square.and.arrow.up") }
                     .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .json,
                                   defaultFilename: "Pulse Listening Stats \(Date.now.formatted(.iso8601.year().month().day()))") { r in
                         if case .success = r { Haptic.success() }
                     }
-                    Button { importing = true } label: { Label("Import Stats", systemImage: "square.and.arrow.down") }
+                    Button { importing = true } label: { SettingsLabel(title: "Import Stats", icon: "square.and.arrow.down") }
                         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { r in
                             guard case .success(let url) = r else { return }
                             let ok = url.startAccessingSecurityScopedResource()
@@ -1410,14 +1447,23 @@ struct SettingsView: View {
 
                 Section {
                     Toggle(isOn: $alwaysShuffle) { Label("Always Shuffle", systemImage: "shuffle") }
-                    VStack(alignment: .leading, spacing: 6) {
+                    // Like Settings → Music → Crossfade: the slider gets its own line with end labels,
+                    // so it starts clear of the icon instead of under it.
+                    VStack(alignment: .leading, spacing: 12) {
                         HStack {
                             Label("Crossfade", systemImage: "wave.3.right")
                             Spacer()
                             Text(crossfade < 1 ? "Off" : "\(Int(crossfade)) s").foregroundStyle(.secondary).monospacedDigit()
                         }
-                        Slider(value: $crossfade, in: 0...12, step: 1)
+                        Slider(value: $crossfade, in: 0...12, step: 1) {
+                            Text("Crossfade")
+                        } minimumValueLabel: {
+                            Text("Off").font(.footnote).foregroundStyle(.secondary)
+                        } maximumValueLabel: {
+                            Text("12 s").font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
+                    .padding(.vertical, 4)
                 } header: {
                     Text("Playback")
                 } footer: {
@@ -1471,6 +1517,14 @@ struct SettingsView: View {
         .onChange(of: haptics) { Haptic.select() }
         .onChange(of: crossfade) { Haptic.select() }
         .onChange(of: coverColor) { Haptic.select() }
+    }
+}
+
+/// A Settings action row: accent icon, normal white text, like the system Settings app (not all red).
+struct SettingsLabel: View {
+    let title: String, icon: String
+    var body: some View {
+        Label { Text(title).foregroundStyle(Color.primary) } icon: { Image(systemName: icon) }
     }
 }
 
