@@ -475,9 +475,11 @@ private struct AboutFooter: View {
         let version = info?["CFBundleShortVersionString"] as? String ?? "1.0"
         let build = info?["CFBundleVersion"] as? String ?? "1"
         VStack(spacing: 8) {
-            ArtPlaceholder(symbolSize: 24)
+            Image("AppLogo")
+                .resizable()
                 .frame(width: 56, height: 56)
-                .clipShape(.rect(cornerRadius: 14, style: .continuous))
+                .clipShape(.rect(cornerRadius: 13, style: .continuous))
+                .accessibilityHidden(true)
             Text("Pulse").font(.headline)
             Text("Version \(version) (\(build))").font(.footnote).foregroundStyle(.secondary)
         }
