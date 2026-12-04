@@ -456,8 +456,6 @@ extension EnvironmentValues {
 struct PlayingBadge: View {
     @Environment(Player.self) private var player
     @Environment(\.fullPlayerOpen) private var covered
-    /// Each middle bar's share of the full height, like the lock screen's wave (the inner ones are tallest).
-    private static let shape: [CGFloat] = [0.8, 1, 0.88, 0.66]
 
     var body: some View {
         ZStack {
@@ -465,14 +463,12 @@ struct PlayingBadge: View {
             // Bars follow the song's actual loudness, ~12 times a second, only while playing and visible.
             TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !player.isPlaying || covered)) { _ in
                 let lv = player.meter()
-                // The lock screen's wave: two still dots, four bars that are tallest in the middle, one short bar,
-                // all growing up and down from the center. Paused, it rests as that same little wave shape.
+                // The lock screen's wave: 7 thin bars, bass on the left to treble on the right, growing up and down
+                // from the center. A band with nothing in it is a dot (paused: all dots).
                 HStack(spacing: 1.75) {
-                    ForEach(0..<2, id: \.self) { _ in Capsule().frame(width: 1.6, height: 1.6) }
-                    ForEach(0..<4, id: \.self) { i in
-                        Capsule().frame(width: 2, height: 17 * Self.shape[i] * CGFloat(0.42 + 0.58 * lv[i]))
+                    ForEach(0..<7, id: \.self) { i in
+                        Capsule().frame(width: 2, height: 2 + 15 * CGFloat(lv[i]))
                     }
-                    Capsule().frame(width: 2, height: 3 + 3 * CGFloat(lv[4]))
                 }
                 .foregroundStyle(.white.opacity(0.92))
                 .frame(height: 18)

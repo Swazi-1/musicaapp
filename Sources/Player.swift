@@ -313,7 +313,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var listenedThisSong: TimeInterval = 0
     @ObservationIgnored private var meterLow: Float = -30
     @ObservationIgnored private var meterHigh: Float = -10
-    @ObservationIgnored private var meterHistory: [Float] = [0, 0, 0, 0, 0]
+    @ObservationIgnored private var meterHistory: [Float] = [0, 0, 0, 0, 0, 0, 0]
     @ObservationIgnored private var spectrum = Spectrum()
     @ObservationIgnored private let dir = Player.musicFolder()
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "m4b", "aac", "wav", "aif", "aiff", "aifc", "flac", "caf"]
@@ -989,12 +989,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         playingSince = (audio?.isPlaying ?? false) ? .now : nil
     }
 
-    /// 0...1 levels for the playing badge's 5 bars, left to right from bass to treble, like Apple Music.
+    /// 0...1 levels for the playing badge's 7 bars, left to right from bass to treble, like Apple Music.
     /// A small window of the song right at the play position is read and split into frequency bands,
     /// so a kick drum lifts the left bar and hi-hats the right one. Falls back to loudness if the file can't be read.
     func meter() -> [Float] {
-        guard let a = audio, a.isPlaying, let t = current else { return [0, 0, 0, 0, 0] }
-        if let bands = spectrum.levels(url: t.url, at: a.currentTime) { return bands.map { 0.1 + 0.9 * $0 } }
+        guard let a = audio, a.isPlaying, let t = current else { return Array(repeating: 0, count: Spectrum.bands) }
+        if let bands = spectrum.levels(url: t.url, at: a.currentTime) { return bands }
         // Metering costs a little on every audio buffer: only switch it on when it's needed.
         if !a.isMeteringEnabled { a.isMeteringEnabled = true }
         a.updateMeters()
@@ -1007,7 +1007,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         let v = max(0, min(1, (db - meterLow) / (meterHigh - meterLow)))
         meterHistory.insert(v, at: 0)
         meterHistory.removeLast()
-        return [meterHistory[2], meterHistory[0], meterHistory[3], meterHistory[1], meterHistory[4]].map { 0.1 + 0.9 * $0 }
+        return [meterHistory[4], meterHistory[2], meterHistory[0], meterHistory[1], meterHistory[3], meterHistory[5], meterHistory[6]]
+            .map { 0.15 + 0.75 * $0 }
     }
 
     /// The loudness fallback above costs a little on every bit of audio: off whenever the bars aren't showing.
@@ -1373,28 +1374,32 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 }
 
-/// Splits a short slice of the song into 5 frequency bands (bass → treble) with an FFT.
+/// Splits a short slice of the song into 7 frequency bands (bass → treble) with an FFT, for the playing wave.
+/// Like the lock screen's: every band is measured against the loudest one lately, so a band with little in it (no bass
+/// in an intro) shrinks to a dot and grows when the beat comes in, instead of every bar always jumping to the top.
 /// Reads its own copy of the file at the play position, so playback itself is untouched.
-/// Only runs while the playing bars are on screen (~12 times a second, well under a millisecond each).
+/// Only runs while the wave is on screen (~12 times a second, well under a millisecond each).
 @MainActor final class Spectrum {
-    private static let n = 1024
-    private static let log2n = vDSP_Length(10)
-    /// Band edges in Hz: bass, low-mid, mid, high-mid, treble.
-    private static let edges: [Double] = [30, 150, 400, 1200, 4000, 12000]
+    static let bands = 7
+    private static let n = 2048
+    private static let log2n = vDSP_Length(11)
+    /// Band edges in Hz, about an octave each.
+    private static let edges: [Double] = [40, 90, 180, 360, 720, 1500, 3500, 10000]
     private var url: URL?
     private var file: AVAudioFile?
     private var buffer: AVAudioPCMBuffer?
     private var failed = false
-    private let setup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2))
-    private var window = [Float](repeating: 0, count: 1024)
-    private var low = [Float](repeating: -60, count: 5)
-    private var high = [Float](repeating: -20, count: 5)
-    private var shown = [Float](repeating: 0, count: 5)
+    private let setup = vDSP_create_fftsetup(11, FFTRadix(kFFTRadix2))
+    private var window = [Float](repeating: 0, count: 2048)
+    /// The loudest band lately, falling slowly: the top of every bar.
+    private var peak: Float?
+    private var db = [Float](repeating: -120, count: 7)
+    private var shown = [Float](repeating: 0, count: 7)
     // Made once and reused: no new memory 12 times a second.
-    private var mono = [Float](repeating: 0, count: 1024)
-    private var re = [Float](repeating: 0, count: 512)
-    private var im = [Float](repeating: 0, count: 512)
-    private var mags = [Float](repeating: 0, count: 512)
+    private var mono = [Float](repeating: 0, count: 2048)
+    private var re = [Float](repeating: 0, count: 1024)
+    private var im = [Float](repeating: 0, count: 1024)
+    private var mags = [Float](repeating: 0, count: 1024)
 
     init() { vDSP_hann_window(&window, vDSP_Length(Self.n), Int32(vDSP_HANN_NORM)) }
 
@@ -1404,8 +1409,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             file = try? AVAudioFile(forReading: u)
             buffer = file.flatMap { AVAudioPCMBuffer(pcmFormat: $0.processingFormat, frameCapacity: AVAudioFrameCount(Self.n)) }
             failed = file == nil || buffer == nil
-            low = Array(repeating: -60, count: 5)
-            high = Array(repeating: -20, count: 5)
+            peak = nil
         }
         guard !failed, let file, let buffer, let setup, file.length > Int64(Self.n) else { return nil }
         let rate = file.processingFormat.sampleRate
@@ -1434,22 +1438,25 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
 
         let binHz = rate / Double(Self.n)
-        var out = [Float](repeating: 0, count: 5)
-        for b in 0..<5 {
+        for b in 0..<Self.bands {
             // Clamped so every band keeps at least one bin: in files at 8 kHz or below the top bands lie past the
-            // highest frequency, and the negative bin count crashed the app here.
+            // highest frequency, and a negative bin count crashed the app here.
             let lo = min(max(1, Int(Self.edges[b] / binHz)), Self.n / 2 - 2)
             let hi = min(Self.n / 2 - 1, max(lo + 1, Int(Self.edges[b + 1] / binHz)))
             var sum: Float = 0
             mags.withUnsafeBufferPointer { mp in vDSP_sve(mp.baseAddress! + lo, 1, &sum, vDSP_Length(hi - lo)) }
-            let db = max(-90, 10 * log10(sum / Float(hi - lo) + 1e-12))
-            // Each band keeps its own range from the song's recent loud and quiet moments, so every bar moves.
-            high[b] = max(db, high[b] - 0.12)
-            low[b] = min(db, low[b] + 0.25)
-            if high[b] - low[b] < 10 { low[b] = high[b] - 10 }
-            let v = max(0, min(1, (db - low[b]) / (high[b] - low[b])))
-            // Snaps up on a hit, falls back a little slower: reads as rhythm instead of flicker.
-            shown[b] = v > shown[b] ? v : shown[b] * 0.6 + v * 0.4
+            // The band's whole energy (not per bin): octave bands then come out about even for normal music.
+            db[b] = 10 * log10(sum + 1e-12)
+        }
+        let loudest = db.max() ?? -120
+        let top = max(loudest, (peak ?? loudest) - 0.1)
+        peak = top
+        var out = [Float](repeating: 0, count: Self.bands)
+        for b in 0..<Self.bands {
+            // 30 dB below the loudest band = a dot.
+            let v = max(0, min(1, (db[b] - (top - 30)) / 30))
+            // Rises quickly on a hit, settles a little slower: smooth like Apple's, still on the beat.
+            shown[b] = v > shown[b] ? shown[b] * 0.3 + v * 0.7 : shown[b] * 0.65 + v * 0.35
             out[b] = shown[b]
         }
         return out
