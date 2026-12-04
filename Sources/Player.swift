@@ -716,7 +716,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             guard audio === a, a.isPlaying else { return false }
             let left = a.duration - a.currentTime - s
             if left <= 0 { return true }
-            try? await Task.sleep(for: .seconds(min(left, 30)))
+            // Sleeps right up to the moment (pause, seek, skip and calls cancel it), then checks again.
+            try? await Task.sleep(for: .seconds(left))
         }
         return false
     }
@@ -825,6 +826,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         meterHistory.removeLast()
         return [meterHistory[2], meterHistory[0], meterHistory[3], meterHistory[1], meterHistory[4]].map { 0.1 + 0.9 * $0 }
     }
+
+    /// The loudness fallback above costs a little on every bit of audio: off whenever the bars aren't showing.
+    func stopMeter() { if audio?.isMeteringEnabled == true { audio?.isMeteringEnabled = false } }
 
     func toggle() { resume(!(audio?.isPlaying ?? false)) }
 
@@ -1000,6 +1004,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     // MARK: Remember the last song between launches
 
     func saveState() {
+        stopMeter()
         logListening()
         let d = UserDefaults.standard
         d.set(current?.url.lastPathComponent, forKey: "lastSong")
@@ -1108,6 +1113,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private var low = [Float](repeating: -60, count: 5)
     private var high = [Float](repeating: -20, count: 5)
     private var shown = [Float](repeating: 0, count: 5)
+    // Made once and reused: no new memory 12 times a second.
+    private var mono = [Float](repeating: 0, count: 1024)
+    private var re = [Float](repeating: 0, count: 512)
+    private var im = [Float](repeating: 0, count: 512)
+    private var mags = [Float](repeating: 0, count: 512)
 
     init() { vDSP_hann_window(&window, vDSP_Length(Self.n), Int32(vDSP_HANN_NORM)) }
 
@@ -1127,23 +1137,22 @@ final class Player: NSObject, AVAudioPlayerDelegate {
               let ch = buffer.floatChannelData, Int(buffer.frameLength) == Self.n else { return nil }
 
         // Mono mix, then the window that keeps the bands clean.
-        var mono = [Float](repeating: 0, count: Self.n)
-        let chans = Int(buffer.format.channelCount)
+        let chans = Int(buffer.format.channelCount), len = vDSP_Length(Self.n), half = vDSP_Length(Self.n / 2)
         mono.withUnsafeMutableBufferPointer { m in
-            let p = m.baseAddress!, len = vDSP_Length(Self.n)
+            let p = m.baseAddress!
+            vDSP_vclr(p, 1, len)
             for c in 0..<chans { vDSP_vadd(p, 1, ch[c], 1, p, 1, len) }
             vDSP_vmul(p, 1, window, 1, p, 1, len)
         }
 
-        var re = [Float](repeating: 0, count: Self.n / 2), im = re, mags = re
         re.withUnsafeMutableBufferPointer { rp in
             im.withUnsafeMutableBufferPointer { ip in
                 var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
                 mono.withUnsafeBytes { raw in
-                    vDSP_ctoz(raw.bindMemory(to: DSPComplex.self).baseAddress!, 2, &split, 1, vDSP_Length(Self.n / 2))
+                    vDSP_ctoz(raw.bindMemory(to: DSPComplex.self).baseAddress!, 2, &split, 1, half)
                 }
                 vDSP_fft_zrip(setup, &split, 1, Self.log2n, FFTDirection(FFT_FORWARD))
-                vDSP_zvmags(&split, 1, &mags, 1, vDSP_Length(Self.n / 2))
+                mags.withUnsafeMutableBufferPointer { mp in vDSP_zvmags(&split, 1, mp.baseAddress!, 1, half) }
             }
         }
 
@@ -1152,7 +1161,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         for b in 0..<5 {
             let lo = max(1, Int(Self.edges[b] / binHz)), hi = min(Self.n / 2 - 1, max(lo + 1, Int(Self.edges[b + 1] / binHz)))
             var sum: Float = 0
-            vDSP_sve(Array(mags[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
+            mags.withUnsafeBufferPointer { mp in vDSP_sve(mp.baseAddress! + lo, 1, &sum, vDSP_Length(hi - lo)) }
             let db = max(-90, 10 * log10(sum / Float(hi - lo) + 1e-12))
             // Each band keeps its own range from the song's recent loud and quiet moments, so every bar moves.
             high[b] = max(db, high[b] - 0.12)

@@ -657,6 +657,8 @@ struct PlayingBadge: View {
             }
         }
         .clipShape(.rect(cornerRadius: 5))
+        .onDisappear { player.stopMeter() }
+        .onChange(of: covered) { _, now in if now { player.stopMeter() } }
     }
 }
 
