@@ -768,7 +768,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             if cf >= 0.5 {
                 guard await self.wait(untilLeft: cf, a), self.preload?.player === p, self.gaplessNext() == t else { return }
                 self.preload = nil
-                self.blend(from: a, to: p, track: t, over: cf)
+                // Woken a little late: fade over what's really left, so the old song still reaches silence instead of cutting off.
+                self.blend(from: a, to: p, track: t, over: max(0.3, min(cf, a.duration - a.currentTime)))
             } else {
                 guard await self.wait(untilLeft: 1, a), self.preload?.player === p, self.gaplessNext() == t else { return }
                 p.play(atTime: a.deviceCurrentTime + max(0, a.duration - a.currentTime))
@@ -812,8 +813,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             guard audio === a, a.isPlaying else { return false }
             let left = a.duration - a.currentTime - s
             if left <= 0 { return true }
-            // Sleeps right up to the moment (pause, seek, skip and calls cancel it), then checks again.
-            try? await Task.sleep(for: .seconds(left))
+            // One long sleep can wake up seconds late (iOS bunches timers together, more with the screen off), which missed
+            // the crossfade/gapless moment and left a short gap between songs. Sleeping half the time left each round
+            // (about 9 wake-ups per song) with a tight tolerance lands on time. Pause, seek, skip and calls cancel it.
+            try? await Task.sleep(for: .seconds(left > 1 ? left / 2 : left), tolerance: .milliseconds(10))
         }
         return false
     }
