@@ -167,6 +167,17 @@ enum Artwork {
         return .some(img)
     }
 
+    /// The biggest small copy saved on disk for this song (list rows, mini player), or nil if there's none or it has no art.
+    static func anySmall(_ url: URL) -> UIImage? {
+        let p = diskPrefix(url) + "-"
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: diskDir.path)) ?? []
+        let sizes = names.filter { $0.hasPrefix(p) }.compactMap { Int($0.dropFirst(p.count)) }
+        for px in sizes.sorted(by: >) {
+            if let hit = cached(url, px: CGFloat(px)), let img = hit { return img }
+        }
+        return nil
+    }
+
     static func load(_ url: URL, px: CGFloat) async -> UIImage? {
         if let hit = cached(url, px: px) { return hit }
         let img = await decode(url, px: px)
@@ -730,7 +741,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             background = hit.map { Artwork.background(of: $0) } ?? Artwork.defaultBackground
             lockArt = Artwork.nowPlaying(hit ?? Artwork.placeholder)
         } else {
-            art = nil
+            // Not in memory (iOS empties it while the app is in the background): a small copy saved for the song list
+            // stands in for the moment the big one takes to load, instead of a one-frame flash of the no-cover placeholder.
+            art = Artwork.anySmall(t.url)
+            if let art { background = Artwork.background(of: art) }
             lockArt = nil
         }
         updateNowPlaying()
