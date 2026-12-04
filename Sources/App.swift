@@ -521,6 +521,13 @@ struct ArtworkView: View {
     }
 }
 
+/// Rounded corners that follow the cover's size (6 pt small, 12 pt big), so they change smoothly as it moves.
+struct ArtShape: Shape {
+    func path(in r: CGRect) -> Path {
+        Path(roundedRect: r, cornerRadius: min(12, max(6, r.width * 0.036)), style: .continuous)
+    }
+}
+
 struct ArtPlaceholder: View {
     var symbolSize: CGFloat
     var body: some View {
@@ -598,13 +605,15 @@ struct NowPlayingView: View {
                     .accessibilityAction { close() }
                 if pane == .art {
                     Spacer(minLength: 16)
-                    cover.padding(.horizontal, 30)
+                    coverSlot.padding(.horizontal, 30)
                     Spacer(minLength: 16)
                     titleRow(small: false).padding(.horizontal, 30)
                 } else {
                     titleRow(small: true).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 6)
                 }
             }
+            // The one cover, gliding between the big spot and the small one (never two covers cross-fading).
+            .overlay(alignment: .topLeading) { movingCover }
             .contentShape(.rect)
             .gesture(dismissDrag)
 
@@ -690,26 +699,49 @@ struct NowPlayingView: View {
     }
 
     /// Square art that shrinks back when paused, like the system player.
-    private var cover: some View {
+    /// Where the big cover goes: an empty square, a bit smaller while paused (as real layout, not a scale effect, so the
+    /// move to the small cover starts from the size you actually see).
+    private var coverSlot: some View {
         Color.clear
             .aspectRatio(1, contentMode: .fit)
-            .overlay { artImage }
-            .clipShape(.rect(cornerRadius: 12))
-            .matchedGeometryEffect(id: "art", in: ns)
-            .shadow(color: .black.opacity(0.35), radius: player.isPlaying ? 28 : 10, y: player.isPlaying ? 16 : 6)
-            .scaleEffect(player.isPlaying ? 1 : 0.78)
+            .overlay {
+                GeometryReader { g in
+                    Color.clear
+                        .matchedGeometryEffect(id: "bigArt", in: ns)
+                        .padding(player.isPlaying ? 0 : g.size.width * 0.11)
+                }
+            }
+    }
+
+    /// One cover view that follows whichever spot is showing (big, or small next to the title). The spots are empty, so
+    /// when they swap only this moves: no second copy fading in or out, which flickered as it reached the small size.
+    private var movingCover: some View {
+        artImage
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(ArtShape())
+            .background {
+                // The shadow follows the size too: full under the big cover, gone on the small one.
+                GeometryReader { g in
+                    let s = min(max((g.size.width - 60) / 200, 0), 1)
+                    ArtShape()
+                        .fill(.black.opacity(0.35 * s))
+                        .blur(radius: (player.isPlaying ? 28 : 10) * s)
+                        .offset(y: (player.isPlaying ? 16 : 6) * s)
+                }
+                .allowsHitTesting(false)
+            }
+            .matchedGeometryEffect(id: pane == .art ? "bigArt" : "smallArt", in: ns, isSource: false)
             .animation(.spring(response: 0.45, dampingFraction: 0.72), value: player.isPlaying)
+            .onTapGesture { if pane != .art { setPane(pane) } }
     }
 
     private func titleRow(small: Bool) -> some View {
         HStack(spacing: small ? 12 : 14) {
             if small {
+                // Only the spot: the cover itself is movingCover.
                 Color.clear
                     .frame(width: 56, height: 56)
-                    .overlay { artImage }
-                    .clipShape(.rect(cornerRadius: 6))
-                    .matchedGeometryEffect(id: "art", in: ns)
-                    .onTapGesture { setPane(pane) }
+                    .matchedGeometryEffect(id: "smallArt", in: ns)
             }
             VStack(alignment: .leading, spacing: small ? 0 : 2) {
                 Text(player.current?.title ?? "").font(small ? .headline : .title3.bold())
