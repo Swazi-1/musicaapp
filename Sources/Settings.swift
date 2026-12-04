@@ -137,7 +137,7 @@ struct SettingsView: View {
 // MARK: - Building blocks
 
 /// A bold heading over a card or a row of tiles, with optional small print under it.
-private struct SettingsGroup<Content: View>: View {
+struct SettingsGroup<Content: View>: View {
     let title: String
     let footer: String?
     let content: Content
@@ -165,7 +165,7 @@ private struct SettingsGroup<Content: View>: View {
     }
 }
 
-private struct SettingsCard<Content: View>: View {
+struct SettingsCard<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -176,12 +176,12 @@ private struct SettingsCard<Content: View>: View {
 }
 
 /// Lines up with the text, not the icon, like the system's own dividers.
-private struct CardDivider: View {
+struct CardDivider: View {
     var body: some View { Divider().padding(.leading, 46) }
 }
 
 /// A small colored square with a white symbol.
-private struct IconTile: View {
+struct IconTile: View {
     let systemImage: String
     let colors: [Color]
 
@@ -446,7 +446,7 @@ private struct ActionTile: View {
     }
 }
 
-private struct LibraryStat: View {
+struct LibraryStat: View {
     let icon: String
     let value: String
     let label: String

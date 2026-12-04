@@ -38,6 +38,8 @@ struct ListenStats: Codable {
     /// When each song was first and last played (only known for listening after this was added).
     var firstPlayed: [String: Date] = [:]
     var lastPlayed: [String: Date] = [:]
+    /// Seconds per hour of the day ("0"..."23"), for When You Listen (only known for listening after this was added).
+    var hours: [String: Double] = [:]
 
     static func dayKey(_ d: Date) -> String {
         let c = Calendar.current.dateComponents([.year, .month, .day], from: d)
@@ -65,6 +67,7 @@ struct ListenStats: Codable {
         days.merge(o.days, uniquingKeysWith: +)
         firstPlayed.merge(o.firstPlayed, uniquingKeysWith: min)
         lastPlayed.merge(o.lastPlayed, uniquingKeysWith: max)
+        hours.merge(o.hours, uniquingKeysWith: +)
     }
 
     /// A deleted song's own numbers go (lifetime totals stay), so a new file with the same name starts from zero.
@@ -107,6 +110,7 @@ extension ListenStats {
         days = try c.decodeIfPresent([String: Double].self, forKey: .days) ?? [:]
         firstPlayed = (try? c.decodeIfPresent([String: Date].self, forKey: .firstPlayed)) ?? [:]
         lastPlayed = (try? c.decodeIfPresent([String: Date].self, forKey: .lastPlayed)) ?? [:]
+        hours = (try? c.decodeIfPresent([String: Double].self, forKey: .hours)) ?? [:]
     }
 }
 
@@ -875,6 +879,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 stats.artists[t.artist.isEmpty ? "Unknown Artist" : t.artist, default: 0] += d
                 stats.songs[song, default: 0] += d
                 stats.days[ListenStats.dayKey(since), default: 0] += d
+                stats.hours[String(Calendar.current.component(.hour, from: since)), default: 0] += d
                 if stats.firstPlayed[song] == nil { stats.firstPlayed[song] = since }
                 stats.lastPlayed[song] = now
                 // A "play" = 30 seconds of the same song, like streaming services count it.
