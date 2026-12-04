@@ -7,11 +7,21 @@ import SwiftUI
 import UIKit.UIGestureRecognizerSubclass
 import UniformTypeIdentifiers
 
+extension Color {
+    /// The app icon's purple (#7C3AED), a touch lighter in dark mode so it reads well on black.
+    static let pulse = Color(UIColor { $0.userInterfaceStyle == .dark
+        ? UIColor(red: 0.58, green: 0.39, blue: 1, alpha: 1)
+        : UIColor(red: 124 / 255, green: 58 / 255, blue: 237 / 255, alpha: 1) })
+    /// The app icon's gradient, for songs without a cover.
+    static let iconPink = Color(red: 1, green: 55 / 255, blue: 95 / 255)
+    static let iconPurple = Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255)
+}
+
 @main
 struct MusicPlayerApp: App {
     @State private var player = Player()
     var body: some Scene {
-        WindowGroup { RootView().environment(player).tint(.pink) }
+        WindowGroup { RootView().environment(player).tint(.pulse) }
     }
 }
 
@@ -231,7 +241,7 @@ struct WeekChart: View {
         let top = hours ? max(2, most / 60) : max(10, most)
         Chart(week) { d in
             BarMark(x: .value("Day", d.id, unit: .day), y: .value("Time", hours ? d.minutes / 60 : d.minutes))
-                .foregroundStyle(Color.pink.gradient)
+                .foregroundStyle(Color.pulse.gradient)
                 .cornerRadius(4)
         }
         .chartYScale(domain: 0...top)
@@ -323,7 +333,7 @@ struct StatsView: View {
                     HStack(spacing: 14) {
                         ArtworkView(url: cover(top.key), size: 64, radius: 32)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Most Listened").font(.caption.weight(.semibold)).foregroundStyle(.pink)
+                            Text("Most Listened").font(.caption.weight(.semibold)).foregroundStyle(Color.pulse)
                             Text(top.key).font(.title3.bold()).lineLimit(1)
                             Text(Self.time(top.value)).font(.subheadline).foregroundStyle(.secondary)
                         }
@@ -696,7 +706,7 @@ struct ArtPlaceholder: View {
     var symbolSize: CGFloat
     var body: some View {
         ZStack {
-            LinearGradient(colors: [.pink, .purple], startPoint: .topLeading, endPoint: .bottomTrailing)
+            LinearGradient(colors: [.iconPink, .iconPurple], startPoint: .topLeading, endPoint: .bottomTrailing)
             Image(systemName: "music.note")
                 .font(.system(size: symbolSize, weight: .semibold))
                 .foregroundStyle(.white)
@@ -1624,7 +1634,7 @@ struct SettingsView: View {
                     Text("About")
                 }
             }
-            .tint(.pink)
+            .tint(.pulse)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1700,7 +1710,7 @@ struct SongStatsView: View {
                         Text(track.title).font(.title3.bold()).multilineTextAlignment(.center)
                         if !track.artist.isEmpty { Text(track.artist).foregroundStyle(.secondary) }
                         if player.isFavorite(track) {
-                            Label("Favorite", systemImage: "star.fill").font(.caption.weight(.semibold)).foregroundStyle(.pink)
+                            Label("Favorite", systemImage: "star.fill").font(.caption.weight(.semibold)).foregroundStyle(Color.pulse)
                         }
                     }
                     .frame(maxWidth: .infinity)
