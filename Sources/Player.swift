@@ -731,6 +731,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         // Remember it now: if iOS kills the app in the background later, launch picks up on this song.
         UserDefaults.standard.set(t.url.lastPathComponent, forKey: "lastSong")
         UserDefaults.standard.set(position, forKey: "lastTime")
+        // Shuffle never runs out: on the last song of a round (repeat off) a fresh round is lined up right after it,
+        // instead of the music stopping with an empty Up Next (the round is saved, so it ran low across launches).
+        if shuffle, repeatMode == .off, let a = anchor, shuffled.count > 1, shuffled.last == a { reshuffle(first: a) }
         saveQueue()
         loadLyrics(t, duration: a.duration)
         // Art already in memory (the next song's is fetched ahead) shows on the same frame as the new title, also on
