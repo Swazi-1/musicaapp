@@ -1082,23 +1082,33 @@ struct RoutePicker: UIViewRepresentable {
 }
 
 /// The queue inside the player: shuffle and repeat on top, then Playing Next and Up Next.
-/// Every song has a ≡ handle: hold it and drag up or down to play it earlier or later.
+/// Hold a song's ≡ handle and drag it up or down to play it earlier or later. Built by hand (not List's edit mode)
+/// so the song you hold gets a soft see-through highlight and only moves up and down, like Apple Music.
 struct QueueList: View {
     @Environment(Player.self) private var player
+    @State private var drag: QueueDrag?
+    @State private var target = 0
+    @State private var geo = QueueScroll()
+    @State private var scroll = ScrollPosition(edge: .top)
+    @State private var autoScroll: Task<Void, Never>?
+    /// Goes false even when the drag is cancelled (player closed, a call), which onEnded doesn't report.
+    @GestureState private var holding = false
+    static let rowHeight: CGFloat = 56
 
     var body: some View {
-        List {
-            HStack(spacing: 10) {
-                QueuePill(systemImage: "shuffle", on: player.shuffle) { Haptic.select(); player.toggleShuffle() }
-                    .accessibilityLabel("Shuffle")
-                QueuePill(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) { Haptic.select(); player.cycleRepeat() }
-                    .accessibilityLabel("Repeat")
-                    .accessibilityValue(player.repeatMode == .one ? "One" : player.repeatMode == .all ? "All" : "Off")
-            }
-            .modifier(QueueRowStyle())
+        let up = player.upcoming
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 10) {
+                    QueuePill(systemImage: "shuffle", on: player.shuffle) { Haptic.select(); player.toggleShuffle() }
+                        .accessibilityLabel("Shuffle")
+                    QueuePill(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) { Haptic.select(); player.cycleRepeat() }
+                        .accessibilityLabel("Repeat")
+                        .accessibilityValue(player.repeatMode == .one ? "One" : player.repeatMode == .all ? "All" : "Off")
+                }
+                .padding(.leading, 24).padding(.trailing, 14).padding(.vertical, 8)
 
-            if !player.upNext.isEmpty {
-                Section {
+                if !player.upNext.isEmpty {
                     HStack {
                         QueueHeader(text: "Playing Next")
                         Spacer()
@@ -1106,42 +1116,169 @@ struct QueueList: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.7))
                     }
-                    .modifier(QueueRowStyle())
+                    .padding(.leading, 24).padding(.trailing, 20).padding(.top, 14).padding(.bottom, 6)
                     ForEach(Array(player.upNext.enumerated()), id: \.offset) { i, t in
-                        Button { Haptic.tap(); player.playFromQueue(at: i) } label: { QueueRow(track: t) }
-                            .modifier(QueueRowStyle())
+                        row(t, index: i, part: .next, count: player.upNext.count) { player.playFromQueue(at: i) }
                     }
-                    .onMove { Haptic.select(); player.moveQueue($0, $1) }
-                    .onDelete { Haptic.tap(); player.removeFromQueue($0) }
                 }
-            }
 
-            Section {
                 QueueHeader(text: player.shuffle ? "Up Next · Shuffled" : "Up Next")
-                    .modifier(QueueRowStyle())
-                ForEach(player.upcoming) { t in
-                    Button { Haptic.tap(); player.jump(to: t) } label: { QueueRow(track: t) }
-                        .modifier(QueueRowStyle())
+                    .padding(.leading, 24).padding(.top, 14).padding(.bottom, 6)
+                ForEach(Array(up.enumerated()), id: \.offset) { i, t in
+                    row(t, index: i, part: .upcoming, count: up.count) { player.jump(to: t) }
                 }
-                .onMove { Haptic.select(); player.moveUpcoming($0, $1) }
             }
+            .padding(.bottom, 12)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        // Always in edit mode: that's what shows the ≡ drag handles.
-        .environment(\.editMode, .constant(.active))
+        .scrollPosition($scroll)
+        .onScrollGeometryChange(for: QueueScroll.self) {
+            QueueScroll(y: $0.contentOffset.y, view: $0.containerSize.height, content: $0.contentSize.height)
+        } action: { _, g in geo = g }
+        .scrollDisabled(drag != nil)
+        .coordinateSpace(.named("queue"))
         .buttonStyle(RowPressStyle())
         .tint(.white)
+        .onChange(of: holding) { _, now in if !now { drop() } }
+        // The song changed under your finger: the list moved on, so let go.
+        .onChange(of: player.current) { autoScroll?.cancel(); drag = nil }
+        .onDisappear { autoScroll?.cancel() }
+    }
+
+    private func row(_ t: Track, index i: Int, part: QueuePart, count: Int, play: @escaping () -> Void) -> some View {
+        let held = drag?.part == part && drag?.from == i
+        let y = offset(part, i)
+        let song = Button { Haptic.tap(); play() } label: { QueueRow(track: t) }
+            .accessibilityActions {
+                if i > 0 { Button("Move Up") { commit(part, from: i, to: i - 1) } }
+                if i < count - 1 { Button("Move Down") { commit(part, from: i, to: i + 1) } }
+            }
+        return HStack(spacing: 0) {
+            if part == .next {
+                song.contextMenu {
+                    Button("Remove from Queue", systemImage: "minus.circle") {
+                        Haptic.tap()
+                        player.removeFromQueue(IndexSet(integer: i))
+                    }
+                }
+            } else {
+                song
+            }
+            Image(systemName: "line.3.horizontal")
+                .font(.body)
+                .foregroundStyle(.white.opacity(0.45))
+                .frame(width: 44, height: Self.rowHeight)
+                .contentShape(.rect)
+                .gesture(handleDrag(part, i, count))
+                .accessibilityHidden(true)
+        }
+        .padding(.leading, 24)
+        .padding(.trailing, 14)
+        .frame(height: Self.rowHeight)
+        .background(.white.opacity(held ? 0.14 : 0))
+        .shadow(color: .black.opacity(held ? 0.22 : 0), radius: 10, y: 4)
+        .offset(y: y)
+        // The held song sticks to your finger; the others slide out of its way.
+        .animation(held && drag?.dropping != true ? nil : .snappy(duration: 0.22), value: y)
+        .zIndex(held ? 1 : 0)
+    }
+
+    private func offset(_ part: QueuePart, _ i: Int) -> CGFloat {
+        guard let d = drag, d.part == part else { return 0 }
+        if i == d.from { return d.moved + geo.y - d.startY }
+        if d.from < target, i > d.from, i <= target { return -Self.rowHeight }
+        if target < d.from, i >= target, i < d.from { return Self.rowHeight }
+        return 0
+    }
+
+    private func handleDrag(_ part: QueuePart, _ i: Int, _ count: Int) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("queue"))
+            .updating($holding) { _, s, _ in s = true }
+            .onChanged { v in
+                if drag == nil {
+                    drag = QueueDrag(part: part, from: i, startY: geo.y)
+                    target = i
+                    Haptic.tap()
+                    startAutoScroll(count)
+                }
+                guard var d = drag, d.part == part, d.from == i, !d.dropping else { return }
+                d.moved = v.translation.height
+                d.finger = v.location.y
+                drag = d
+                updateTarget(count)
+            }
+            .onEnded { _ in drop() }
+    }
+
+    private func updateTarget(_ count: Int) {
+        guard let d = drag, !d.dropping else { return }
+        let shift = d.moved + geo.y - d.startY
+        let t = min(max(d.from + Int((shift / Self.rowHeight).rounded()), 0), max(count - 1, 0))
+        if t != target { target = t; Haptic.select() }
+    }
+
+    /// Holding a song near the top or bottom edge scrolls the list, faster the closer you get.
+    private func startAutoScroll(_ count: Int) {
+        autoScroll?.cancel()
+        autoScroll = Task { @MainActor in
+            while !Task.isCancelled, let d = drag, !d.dropping {
+                let edge: CGFloat = 60
+                var step: CGFloat = 0
+                if d.finger < edge { step = -(edge - max(d.finger, 0)) / edge * 9 }
+                else if d.finger > geo.view - edge { step = (min(d.finger, geo.view) - (geo.view - edge)) / edge * 9 }
+                let y = min(max(geo.y + step, 0), max(0, geo.content - geo.view))
+                if abs(y - geo.y) > 0.1 {
+                    scroll.scrollTo(y: y)
+                    geo.y = y
+                    updateTarget(count)
+                }
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+    }
+
+    /// Lands the song in its gap, then makes the move for real (no jump: everything is already in place).
+    private func drop() {
+        autoScroll?.cancel()
+        guard var d = drag, !d.dropping else { return }
+        let to = target
+        d.dropping = true
+        d.moved = CGFloat(to - d.from) * Self.rowHeight - (geo.y - d.startY)
+        withAnimation(.snappy(duration: 0.22)) { drag = d }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(240))
+            guard drag?.dropping == true else { return }
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                if to != d.from { commit(d.part, from: d.from, to: to) }
+                drag = nil
+            }
+        }
+    }
+
+    private func commit(_ part: QueuePart, from: Int, to: Int) {
+        let dest = to > from ? to + 1 : to
+        if part == .next { player.moveQueue(IndexSet(integer: from), dest) } else { player.moveUpcoming(IndexSet(integer: from), dest) }
     }
 }
 
-struct QueueRowStyle: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .listRowBackground(Color.clear)
-            .listRowSeparatorTint(.white.opacity(0.12))
-            .listRowInsets(EdgeInsets(top: 6, leading: 24, bottom: 6, trailing: 14))
-    }
+enum QueuePart { case next, upcoming }
+
+struct QueueDrag {
+    let part: QueuePart
+    let from: Int
+    /// Scroll position when the drag began: the list can scroll under your finger while you hold.
+    let startY: CGFloat
+    var moved: CGFloat = 0
+    /// Finger height inside the visible list, for scrolling at the edges.
+    var finger: CGFloat = 0
+    var dropping = false
+}
+
+struct QueueScroll: Equatable {
+    var y: CGFloat = 0
+    var view: CGFloat = 0
+    var content: CGFloat = 0
 }
 
 struct QueueHeader: View {
@@ -1175,10 +1312,10 @@ struct QueueRow: View {
     let track: Track
     var body: some View {
         HStack(spacing: 12) {
-            ArtworkView(url: track.url, size: 40, radius: 5)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(track.title).foregroundStyle(.primary)
-                if !track.artist.isEmpty { Text(track.artist).font(.subheadline).foregroundStyle(.secondary) }
+            ArtworkView(url: track.url, size: 48, radius: 5)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(track.title).font(.body.leading(.tight)).foregroundStyle(.primary)
+                if !track.artist.isEmpty { Text(track.artist).font(.subheadline.leading(.tight)).foregroundStyle(.secondary) }
             }
             .lineLimit(1)
             Spacer(minLength: 0)
