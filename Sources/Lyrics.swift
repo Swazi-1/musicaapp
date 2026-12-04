@@ -115,7 +115,7 @@ enum LyricsStore {
 
     private static func file(_ key: String) -> URL { dir.appendingPathComponent(key + ".json", isDirectory: false) }
 
-    static func saved(_ key: String) async -> Saved? {
+    static func saved(_ key: String) -> Saved? {
         guard let d = try? Data(contentsOf: file(key)) else { return nil }
         return try? JSONDecoder().decode(Saved.self, from: d)
     }
@@ -290,6 +290,8 @@ struct LyricsView: View {
             resume?.cancel()
             following = true
             player.seek(line.time)
+            // Like Apple Music: tapping a line while paused plays from it.
+            if !player.isPlaying { player.resume(true) }
         }
         .accessibilityAddTraits(.isButton)
         .accessibilityHint("Plays from this line")

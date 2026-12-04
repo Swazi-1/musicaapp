@@ -525,6 +525,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     func delete(_ t: Track) {
         let wasCurrent = current == t, wasPlaying = isPlaying
+        // Its last stretch counts in the totals now, before its own numbers go below: counted later (when the next song
+        // starts) it brought them back, so the deleted song stayed in the stats and a new file with its name inherited them.
+        if wasCurrent { logListening(); playingSince = nil }
         try? FileManager.default.removeItem(at: t.url)
         Artwork.forget([t.url])
         // The list position moves to the song before it while the order still has it, so playing on goes to the song
@@ -711,6 +714,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         current = t
         isPlaying = a.isPlaying
         playingSince = a.isPlaying ? .now : nil
+        // Also when the same song starts over (repeat one, tapping it again): the lyrics follow from its start again
+        // instead of staying stuck on the last line.
+        seekCount &+= 1
         // Remember it now: if iOS kills the app in the background later, launch picks up on this song.
         UserDefaults.standard.set(t.url.lastPathComponent, forKey: "lastSong")
         UserDefaults.standard.set(position, forKey: "lastTime")
@@ -750,7 +756,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// (reading it then made a running sleep timer cut off a gapless song that had already started).
     private func gaplessNext(left: TimeInterval? = nil) -> Track? {
         guard !sleepAfterSong, let a = audio else { return nil }
-        if let e = sleepEnd, e.timeIntervalSinceNow < (left ?? a.duration - a.currentTime) + 1 { return nil }
+        // The sleep timer runs out within 7 s of this song's end: nothing more (finished() stops there by the same rule).
+        // A next song lined up anyway started at full volume and got cut off a few seconds later.
+        if let e = sleepEnd, e.timeIntervalSinceNow < (left ?? a.duration - a.currentTime) + 7 { return nil }
         if repeatMode == .one { return current }
         if let q = upNext.first { return q }
         let o = order
@@ -871,15 +879,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         guard lyricsFor != key else { return }
         lyricsFor = key
         lyricsTask?.cancel()
-        lyrics = nil
-        lyricsLoading = true
+        // The saved copy is a few KB: read right away, so saved timed lyrics show on the same frame as the new song
+        // (waiting for it flashed the loading spinner at every song change).
+        let saved = LyricsStore.saved(key)
+        lyrics = saved?.synced.flatMap { Lyrics(synced: $0, key: key) }
+        lyricsLoading = lyrics == nil
+        guard lyricsLoading else { return }
         lyricsTask = Task { [weak self] in
-            let saved = await LyricsStore.saved(key)
-            var found = saved?.synced.flatMap { Lyrics(synced: $0, key: key) }
-            if found == nil, let e = await Player.embeddedLyrics(t.url) { found = Lyrics(plain: e, key: key, online: false) }
+            let embedded = await Player.embeddedLyrics(t.url)
             guard let self, !Task.isCancelled, self.lyricsFor == key else { return }
-            if let found { self.lyrics = found }
-            if found?.synced == true { self.lyricsLoading = false; return }
+            if let embedded { self.lyrics = Lyrics(plain: embedded, key: key, online: false) }
             var s = saved
             // Not asked yet, or LRCLIB had nothing a week ago (it keeps growing): ask.
             let ask = s.map { $0.synced == nil && $0.plain == nil && !$0.instrumental && $0.checked.timeIntervalSinceNow < -7 * 86400 } ?? true
