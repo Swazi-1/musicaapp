@@ -3,6 +3,7 @@ import Charts
 import Combine
 import MediaPlayer
 import SwiftUI
+import UIKit.UIGestureRecognizerSubclass
 import UniformTypeIdentifiers
 
 @main
@@ -41,6 +42,7 @@ struct RootView: View {
                 .scrollEdgeEffectStyle(playing ? .hard : .soft, for: .bottom)
         }
         .animation(.snappy, value: playing)
+            .background(MenuTouchWatcherInstaller())
             .sheet(isPresented: $showNow) { NowPlayingView() }
             .modifier(DeleteConfirm(active: !showNow))
             // "Open with" from Files, AirDrop or the share sheet.
@@ -54,26 +56,62 @@ struct RootView: View {
 }
 
 /// iOS lets a tap that closes a menu "fall through" to whatever is under it.
-/// Menus report when they open; the next tap anywhere only closes the menu.
+/// A watcher on the window sees every touch as it starts (without blocking it) and notes whether
+/// a menu was on screen right then. If so, that touch is the one closing the menu and rows ignore it.
 @MainActor enum MenuGuard {
-    private static var open = false
-    private static var closedAt = Date.distantPast
+    fileprivate static var touchClosesMenu = false
 
-    static func opened() { open = true }
-    static func closed() { open = false; closedAt = .now }
+    /// True if the current tap is the one that closed a menu (so it should do nothing).
+    static func swallowTap() -> Bool { touchClosesMenu }
 
-    /// True if this tap was the one that closed a menu (so it should do nothing).
-    static func swallowTap() -> Bool {
-        if open { open = false; closedAt = .now; return true }
-        return Date.now.timeIntervalSince(closedAt) < 0.4
+    /// Menus (⋯, long press, toolbar) show inside a "ContextMenu" container view near the top of the window.
+    fileprivate static func menuOnScreen(in w: UIWindow) -> Bool {
+        func isMenu(_ v: UIView) -> Bool { NSStringFromClass(type(of: v)).contains("ContextMenu") }
+        for a in w.subviews {
+            if isMenu(a) { return true }
+            for b in a.subviews {
+                if isMenu(b) { return true }
+                for c in b.subviews where isMenu(c) { return true }
+            }
+        }
+        return false
     }
 }
 
-extension View {
-    /// Put on a menu's content so taps that close the menu don't also hit what's underneath.
-    func guardsTapThrough() -> some View {
-        onAppear { MenuGuard.opened() }.onDisappear { MenuGuard.closed() }
+/// Never recognizes anything and never delays or cancels touches: it only looks at where each one starts.
+private final class MenuTouchWatcher: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    static func make() -> MenuTouchWatcher {
+        let g = MenuTouchWatcher(target: nil, action: nil)
+        g.cancelsTouchesInView = false
+        g.delaysTouchesBegan = false
+        g.delaysTouchesEnded = false
+        g.delegate = g
+        return g
     }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let w = view as? UIWindow { MenuGuard.touchClosesMenu = MenuGuard.menuOnScreen(in: w) }
+        state = .failed
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+}
+
+/// Puts the watcher on the app's window once.
+private struct MenuTouchWatcherInstaller: UIViewRepresentable {
+    final class Hook: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard let w = window, !(w.gestureRecognizers ?? []).contains(where: { $0 is MenuTouchWatcher }) else { return }
+            w.addGestureRecognizer(MenuTouchWatcher.make())
+        }
+    }
+    func makeUIView(context: Context) -> Hook {
+        let h = Hook()
+        h.isUserInteractionEnabled = false
+        return h
+    }
+    func updateUIView(_ v: Hook, context: Context) {}
 }
 
 // MARK: - Library
@@ -132,7 +170,6 @@ struct LibraryView: View {
                             Toggle("Favorites Only", systemImage: "star", isOn: $favoritesOnly)
                         }
                         .tint(.primary) // white star, like the other menus
-                        .guardsTapThrough()
                     } label: {
                         Label("Sort and Filter", systemImage: favoritesOnly ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
                     }
@@ -362,7 +399,7 @@ struct SongList: View {
                 TrackRow(track: t)
                     .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 8))
                     .listRowSeparator(t.id == tracks.first?.id ? .hidden : .automatic, edges: .top)
-                    .contextMenu { TrackActions(track: t).guardsTapThrough() }
+                    .contextMenu { TrackActions(track: t) }
                     .tint(.primary) // white menu icons, like Apple Music
                     // Swipe right = Play Next, like Apple Music. A full swipe triggers it straight away.
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -490,7 +527,7 @@ struct TrackRow: View {
             }
             .buttonStyle(RowPressStyle())
             Menu {
-                TrackActions(track: track).guardsTapThrough()
+                TrackActions(track: track)
             } label: {
                 Image(systemName: "ellipsis")
                     .foregroundStyle(Color.primary)
@@ -687,7 +724,6 @@ struct NowPlayingView: View {
                         }
                     }
                     Section { DeleteSongButton(track: t) }
-                        .guardsTapThrough()
                 } label: {
                     Image(systemName: "ellipsis")
                         .frame(width: 32, height: 32)
