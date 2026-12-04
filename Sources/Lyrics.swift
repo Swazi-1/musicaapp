@@ -192,8 +192,9 @@ struct LyricsView: View {
     @State private var resume: Task<Void, Never>?
     @ScaledMetric(relativeTo: .title) private var size: CGFloat = 30
 
-    /// The sung line sits a little below the top, with the line before it still in view.
-    private static let anchor = UnitPoint(x: 0, y: 0.2)
+    /// The sung line sits a little below the top, with the line before it still in view. x must stay 0.5 (centered):
+    /// a leading anchor made the list scroll sideways by its side padding (text stuck to the left edge, then no follow).
+    private static let anchor = UnitPoint(x: 0.5, y: 0.2)
 
     private struct SyncKey: Hashable {
         let seek: Int
@@ -245,11 +246,12 @@ struct LyricsView: View {
             }
             .scrollIndicators(.hidden)
             .mask(fade)
-            .onScrollPhaseChange { _, now in
+            .onScrollPhaseChange { old, now in
                 if now == .interacting {
                     resume?.cancel()
                     withAnimation(.easeOut(duration: 0.25)) { following = false }
-                } else if now == .idle, !following {
+                } else if now == .idle, old == .interacting || old == .decelerating {
+                    // Every time your own scrolling stops (not ours), follow again shortly after.
                     resume?.cancel()
                     resume = Task {
                         try? await Task.sleep(for: .seconds(2.5))
