@@ -257,8 +257,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var background = Artwork.defaultBackground
     private(set) var favorites = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
     private(set) var shuffle = UserDefaults.standard.bool(forKey: "shuffle") || UserDefaults.standard.bool(forKey: "alwaysShuffle")
-    /// The playing song's embedded lyrics (ID3 / iTunes tags), nil if it has none.
-    private(set) var lyrics: String?
+    /// The playing song's lyrics: timed (LRCLIB) or plain (the file's own tags, or LRCLIB's plain text).
+    private(set) var lyrics: Lyrics?
+    /// Still looking: the saved copy, the file's tags, then LRCLIB.
+    private(set) var lyricsLoading = false
+    @ObservationIgnored private var lyricsTask: Task<Void, Never>?
+    /// File name the lyrics belong to, so repeat-one doesn't load them again.
+    @ObservationIgnored private var lyricsFor: String?
     private(set) var repeatMode = RepeatMode(rawValue: UserDefaults.standard.string(forKey: "repeat") ?? "") ?? .off
     /// Songs added with Play Next / Add to Queue. They play before the rest of the list.
     private(set) var upNext: [Track] = []
@@ -533,6 +538,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         // Its own plays and times go too, so a later song with the same file name starts from zero.
         stats.forgetSong(t.url.lastPathComponent)
         stats.save()
+        LyricsStore.forget(t.url.lastPathComponent)
         pruneLists()
         // Like skipping: the queue or the list carries on (paused if it was paused) instead of everything stopping.
         if wasCurrent, !advance(autoplay: wasPlaying) { stop() }
@@ -709,7 +715,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         UserDefaults.standard.set(t.url.lastPathComponent, forKey: "lastSong")
         UserDefaults.standard.set(position, forKey: "lastTime")
         saveQueue()
-        lyrics = nil
+        loadLyrics(t, duration: a.duration)
         // Art already in memory (the next song's is fetched ahead) shows on the same frame as the new title, also on
         // the lock screen. Otherwise the placeholder shows while it loads: never the previous song's cover.
         let hit = Artwork.cached(t.url, px: 1000)
@@ -722,11 +728,6 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             lockArt = nil
         }
         updateNowPlaying()
-        Task {
-            let l = await Self.lyrics(t.url)
-            guard current == t else { return }
-            lyrics = l
-        }
         if hit == nil {
             Task {
                 let (img, bg) = await Artwork.forPlayer(t.url)
@@ -851,7 +852,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// Settings changed (crossfade length): plan the end of this song again with the new value.
     func refreshPlan() { planGapless() }
 
-    nonisolated static func lyrics(_ url: URL) async -> String? {
+    nonisolated static func embeddedLyrics(_ url: URL) async -> String? {
         guard let items = try? await AVURLAsset(url: url).load(.metadata) else { return nil }
         for i in items where i.identifier == .iTunesMetadataLyrics || i.identifier == .id3MetadataUnsynchronizedLyric {
             if let v = try? await i.load(.stringValue) {
@@ -861,6 +862,39 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             }
         }
         return nil
+    }
+
+    /// Timed lyrics saved earlier, else the file's own lyrics, then LRCLIB (once per song, saved for offline after):
+    /// timed lyrics found there replace the file's plain ones.
+    private func loadLyrics(_ t: Track, duration: TimeInterval) {
+        let key = t.url.lastPathComponent
+        guard lyricsFor != key else { return }
+        lyricsFor = key
+        lyricsTask?.cancel()
+        lyrics = nil
+        lyricsLoading = true
+        lyricsTask = Task { [weak self] in
+            let saved = await LyricsStore.saved(key)
+            var found = saved?.synced.flatMap { Lyrics(synced: $0, key: key) }
+            if found == nil, let e = await Player.embeddedLyrics(t.url) { found = Lyrics(plain: e, key: key, online: false) }
+            guard let self, !Task.isCancelled, self.lyricsFor == key else { return }
+            if let found { self.lyrics = found }
+            if found?.synced == true { self.lyricsLoading = false; return }
+            var s = saved
+            // Not asked yet, or LRCLIB had nothing a week ago (it keeps growing): ask.
+            let ask = s.map { $0.synced == nil && $0.plain == nil && !$0.instrumental && $0.checked.timeIntervalSinceNow < -7 * 86400 } ?? true
+            if ask, let fresh = await LyricsStore.fetch(title: t.title, artist: t.artist, duration: duration) {
+                s = fresh
+                await LyricsStore.save(fresh, key)
+            }
+            guard !Task.isCancelled, self.lyricsFor == key else { return }
+            if let sy = s?.synced, let l = Lyrics(synced: sy, key: key) {
+                self.lyrics = l
+            } else if self.lyrics == nil, let p = s?.plain {
+                self.lyrics = Lyrics(plain: p, key: key, online: true)
+            }
+            self.lyricsLoading = false
+        }
     }
 
     func resume(_ on: Bool) {
@@ -1039,7 +1073,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         current = nil
         isPlaying = false
         art = nil
+        lyricsTask?.cancel()
+        lyricsFor = nil
         lyrics = nil
+        lyricsLoading = false
         background = Artwork.defaultBackground
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         saveState()

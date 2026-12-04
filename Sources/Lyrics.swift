@@ -1,0 +1,344 @@
+import SwiftUI
+
+// MARK: - Lyrics model
+
+struct LyricLine: Identifiable, Sendable {
+    let id: Int
+    let time: TimeInterval
+    /// Empty = a pause in the singing, shown as "…".
+    let text: String
+}
+
+/// Timed lines (LRCLIB) or plain text (the song file's own tags, or LRCLIB's plain lyrics).
+struct Lyrics: Sendable {
+    /// Song file name + kind: a new value resets the lyrics view (new song, or plain replaced by timed).
+    let key: String
+    let lines: [LyricLine]
+    let text: String?
+    let online: Bool
+    var synced: Bool { text == nil }
+
+    init?(synced lrc: String, key: String) {
+        let parsed = Self.parse(lrc)
+        guard let first = parsed.first(where: { !$0.text.isEmpty }) else { return nil }
+        var lines: [LyricLine] = []
+        // A long intro gets the dots before the first line, like Apple Music.
+        if first.time >= 4 { lines.append(LyricLine(id: 0, time: 0, text: "")) }
+        for (n, p) in parsed.enumerated() {
+            if p.text.isEmpty {
+                // Only pauses long enough to notice get dots, and never two in a row.
+                let next = parsed[(n + 1)...].first?.time ?? .infinity
+                guard next - p.time >= 4, lines.last.map({ !$0.text.isEmpty }) ?? false else { continue }
+            }
+            lines.append(LyricLine(id: lines.count, time: p.time, text: p.text))
+        }
+        self.key = key + "|s"
+        self.lines = lines
+        text = nil
+        online = true
+    }
+
+    init?(plain: String, key: String, online: Bool) {
+        let t = plain.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return nil }
+        self.key = key + "|p"
+        lines = []
+        text = t
+        self.online = online
+    }
+
+    /// The line being sung at `t` (-1 before the first one). Binary search: lines are in time order.
+    func index(at t: TimeInterval) -> Int {
+        var lo = 0, hi = lines.count
+        while lo < hi {
+            let m = (lo + hi) / 2
+            if lines[m].time <= t { lo = m + 1 } else { hi = m }
+        }
+        return lo - 1
+    }
+
+    /// "[01:02.34]Text" lines. Several stamps on one line repeat it; tags like [ar:…] and word stamps <…> are skipped.
+    private static func parse(_ lrc: String) -> [(time: TimeInterval, text: String)] {
+        var out: [(time: TimeInterval, text: String)] = []
+        for raw in lrc.split(whereSeparator: \.isNewline) {
+            var rest = raw[...]
+            var times: [TimeInterval] = []
+            while rest.first == "[", let close = rest.firstIndex(of: "]") {
+                guard let t = stamp(rest[rest.index(after: rest.startIndex)..<close]) else { break }
+                times.append(t)
+                rest = rest[rest.index(after: close)...]
+            }
+            guard !times.isEmpty else { continue }
+            var text = String(rest)
+            if text.contains("<") {
+                text = text.replacingOccurrences(of: "<\\d+:\\d+(?:[.,]\\d+)?>", with: "", options: .regularExpression)
+            }
+            text = text.trimmingCharacters(in: .whitespaces)
+            for t in times { out.append((time: t, text: text)) }
+        }
+        return out.sorted { $0.time < $1.time }
+    }
+
+    private static func stamp(_ s: Substring) -> TimeInterval? {
+        let p = s.split(separator: ":")
+        guard p.count == 2, let m = Double(p[0]), let sec = Double(p[1].replacingOccurrences(of: ",", with: ".")) else { return nil }
+        return m * 60 + sec
+    }
+}
+
+// MARK: - LRCLIB + saved copies
+
+/// Lyrics are asked from LRCLIB (free, no account) once per song and saved in the app,
+/// so they show instantly and offline after that. Only the song's title, artist and length are sent.
+enum LyricsStore {
+    struct Saved: Codable, Sendable {
+        var synced: String?
+        var plain: String?
+        var instrumental = false
+        var checked = Date.now
+    }
+
+    private struct Record: Decodable {
+        let duration: Double?
+        let instrumental: Bool?
+        let plainLyrics: String?
+        let syncedLyrics: String?
+    }
+
+    private static let dir: URL = {
+        let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Lyrics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }()
+
+    private static func file(_ key: String) -> URL { dir.appendingPathComponent(key + ".json", isDirectory: false) }
+
+    static func saved(_ key: String) async -> Saved? {
+        guard let d = try? Data(contentsOf: file(key)) else { return nil }
+        return try? JSONDecoder().decode(Saved.self, from: d)
+    }
+
+    static func save(_ s: Saved, _ key: String) async {
+        try? JSONEncoder().encode(s).write(to: file(key), options: .atomic)
+    }
+
+    static func forget(_ key: String) { try? FileManager.default.removeItem(at: file(key)) }
+
+    /// nil = couldn't ask (offline, cancelled): try again next time. A Saved with nothing in it = LRCLIB has none.
+    static func fetch(title: String, artist: String, duration: TimeInterval) async -> Saved? {
+        let clean = title
+            .replacingOccurrences(of: "\\s*[\\(\\[][^\\)\\]]*[\\)\\]]", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\\s+-\\s+.*$", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        var queries: [[URLQueryItem]] = []
+        if !artist.isEmpty {
+            queries.append([URLQueryItem(name: "track_name", value: title), URLQueryItem(name: "artist_name", value: artist)])
+            if !clean.isEmpty, clean != title {
+                queries.append([URLQueryItem(name: "track_name", value: clean), URLQueryItem(name: "artist_name", value: artist)])
+            }
+        }
+        queries.append([URLQueryItem(name: "q", value: "\(clean.isEmpty ? title : clean) \(artist)".trimmingCharacters(in: .whitespaces))])
+        var asked = false
+        for q in queries {
+            if Task.isCancelled { return nil }
+            guard let found = await search(q) else { continue }
+            asked = true
+            if let r = best(found, duration) {
+                return Saved(synced: r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 },
+                             plain: r.plainLyrics.flatMap { $0.isEmpty ? nil : $0 },
+                             instrumental: r.instrumental ?? false)
+            }
+        }
+        return asked && !Task.isCancelled ? Saved() : nil
+    }
+
+    private static func search(_ items: [URLQueryItem]) async -> [Record]? {
+        guard var c = URLComponents(string: "https://lrclib.net/api/search") else { return nil }
+        c.queryItems = items
+        // "+" would be read as a space.
+        c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = c.url else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.setValue("Pulse/1.0 (iOS music player)", forHTTPHeaderField: "User-Agent")
+        guard let r = try? await URLSession.shared.data(for: req),
+              (r.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return try? JSONDecoder().decode([Record].self, from: r.0)
+    }
+
+    /// Same song = length within 5 s (another version is timed differently). Timed lyrics first, closest length first.
+    private static func best(_ found: [Record], _ duration: TimeInterval) -> Record? {
+        func off(_ r: Record) -> Double { duration > 0 ? abs((r.duration ?? duration) - duration) : 0 }
+        let close = found.filter { off($0) <= 5 }.sorted { off($0) < off($1) }
+        return close.first { $0.syncedLyrics?.isEmpty == false }
+            ?? close.first { $0.plainLyrics?.isEmpty == false }
+            ?? close.first { $0.instrumental == true }
+    }
+}
+
+// MARK: - Lyrics view
+
+/// Apple Music style: big bold lines, the one being sung bright, the rest dim and softly blurred, scrolling along by
+/// itself. Scroll to look around (the blur goes, it follows again a moment later), tap a line to jump there.
+/// Wakes up once per line instead of every frame, and not at all while paused or in the background.
+struct LyricsView: View {
+    @Environment(Player.self) private var player
+    @Environment(\.scenePhase) private var phase
+    let lyrics: Lyrics?
+    let loading: Bool
+    @State private var active = -1
+    @State private var following = true
+    @State private var resume: Task<Void, Never>?
+    @ScaledMetric(relativeTo: .title) private var size: CGFloat = 30
+
+    /// The sung line sits a little below the top, with the line before it still in view.
+    private static let anchor = UnitPoint(x: 0, y: 0.2)
+
+    private struct SyncKey: Hashable {
+        let seek: Int
+        let playing: Bool
+        let visible: Bool
+    }
+
+    var body: some View {
+        Group {
+            if let lyrics, let text = lyrics.text {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(text)
+                            .font(.system(size: size * 0.8, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .lineSpacing(6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                        credit(lyrics)
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 24)
+                }
+                .scrollIndicators(.hidden)
+                .mask(fade)
+            } else if let lyrics {
+                synced(lyrics)
+            } else if loading {
+                ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ContentUnavailableView("No Lyrics", systemImage: "quote.bubble",
+                                       description: Text("No lyrics found for this song."))
+            }
+        }
+        .onDisappear { resume?.cancel() }
+    }
+
+    private func synced(_ l: Lyrics) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(l.lines) { line in row(line, proxy) }
+                    credit(l)
+                }
+                .padding(.horizontal, 28)
+                .padding(.top, 20)
+                // Room for the last line to scroll up to its spot.
+                .padding(.bottom, 360)
+            }
+            .scrollIndicators(.hidden)
+            .mask(fade)
+            .onScrollPhaseChange { _, now in
+                if now == .interacting {
+                    resume?.cancel()
+                    withAnimation(.easeOut(duration: 0.25)) { following = false }
+                } else if now == .idle, !following {
+                    resume?.cancel()
+                    resume = Task {
+                        try? await Task.sleep(for: .seconds(2.5))
+                        guard !Task.isCancelled else { return }
+                        follow(proxy)
+                    }
+                }
+            }
+            .task(id: SyncKey(seek: player.seekCount, playing: player.isPlaying, visible: phase == .active)) {
+                await track(l, proxy)
+            }
+        }
+    }
+
+    private func row(_ line: LyricLine, _ proxy: ScrollViewProxy) -> some View {
+        let on = line.id == active
+        let away = CGFloat(min(abs(line.id - active), 3))
+        return Group {
+            if line.text.isEmpty {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: size * 0.9, weight: .bold))
+                    .symbolEffect(.variableColor.iterative, isActive: on && player.isPlaying)
+                    .accessibilityHidden(true)
+            } else {
+                Text(line.text).font(.system(size: size, weight: .bold))
+            }
+        }
+        .foregroundStyle(.white.opacity(on ? 1 : 0.32))
+        .blur(radius: following && !on ? away * 0.8 : 0)
+        .scaleEffect(on ? 1 : 0.97, anchor: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 12)
+        .contentShape(.rect)
+        .id(line.id)
+        .onTapGesture {
+            resume?.cancel()
+            following = true
+            player.seek(line.time)
+        }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("Plays from this line")
+    }
+
+    @ViewBuilder private func credit(_ l: Lyrics) -> some View {
+        if l.online {
+            Text("Lyrics from LRCLIB")
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.4))
+                .padding(.top, 28)
+        }
+    }
+
+    private var fade: some View {
+        LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.06),
+                               .init(color: .black, location: 0.9), .init(color: .clear, location: 1)],
+                       startPoint: .top, endPoint: .bottom)
+    }
+
+    /// Lights the line being sung, then sleeps until the next one starts. A seek, play/pause or leaving the app
+    /// restarts it (task id), so it never runs on its own clock.
+    private func track(_ l: Lyrics, _ proxy: ScrollViewProxy) async {
+        guard phase == .active else { return }
+        var first = true
+        while !Task.isCancelled {
+            // A hair early, so the line lights up as it's sung rather than just after.
+            let now = player.time + 0.2
+            let i = l.index(at: now)
+            if i != active {
+                if first, active < 0 {
+                    // Opening the lyrics: jump straight to the spot, no long scroll from the top.
+                    active = i
+                    if following, i >= 0 { proxy.scrollTo(i, anchor: Self.anchor) }
+                } else {
+                    withAnimation(.spring(duration: 0.6, bounce: 0.12)) {
+                        active = i
+                        if following { proxy.scrollTo(max(i, 0), anchor: Self.anchor) }
+                    }
+                }
+            }
+            first = false
+            guard player.isPlaying, i + 1 < l.lines.count else { return }
+            try? await Task.sleep(for: .seconds(max(0.05, l.lines[i + 1].time - now)), tolerance: .milliseconds(15))
+        }
+    }
+
+    private func follow(_ proxy: ScrollViewProxy) {
+        withAnimation(.spring(duration: 0.6)) {
+            following = true
+            if active >= 0 { proxy.scrollTo(active, anchor: Self.anchor) }
+        }
+    }
+}

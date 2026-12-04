@@ -610,7 +610,12 @@ struct NowPlayingView: View {
 
             if pane != .art {
                 Group {
-                    if pane == .lyrics { LyricsView(text: player.lyrics) } else { QueueList() }
+                    if pane == .lyrics {
+                        LyricsView(lyrics: player.lyrics, loading: player.lyricsLoading)
+                            .id(player.lyrics?.key ?? "none")
+                    } else {
+                        QueueList()
+                    }
                 }
                 .frame(maxHeight: .infinity)
                 .transition(.opacity)
@@ -789,8 +794,8 @@ struct NowPlayingView: View {
     private var bottomRow: some View {
         HStack(spacing: 0) {
             ToggleIcon(systemImage: pane == .lyrics ? "quote.bubble.fill" : "quote.bubble", on: pane == .lyrics) { setPane(.lyrics) }
-                .opacity(player.lyrics == nil && pane != .lyrics ? 0.35 : 1)
-                .disabled(player.lyrics == nil && pane != .lyrics)
+                .opacity(player.lyrics == nil && !player.lyricsLoading && pane != .lyrics ? 0.35 : 1)
+                .disabled(player.lyrics == nil && !player.lyricsLoading && pane != .lyrics)
                 .accessibilityLabel("Lyrics")
                 .frame(maxWidth: .infinity)
             RouteButton()
@@ -834,32 +839,6 @@ struct StatusBarOwner: UIViewControllerRepresentable {
         return p
     }
     func updateUIViewController(_ vc: Probe, context: Context) {}
-}
-
-struct LyricsView: View {
-    let text: String?
-    var body: some View {
-        if let text {
-            ScrollView {
-                Text(text)
-                    .font(.title2.bold())
-                    .foregroundStyle(.white.opacity(0.9))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 30)
-                    .padding(.vertical, 24)
-                    .textSelection(.enabled)
-            }
-            .scrollIndicators(.hidden)
-            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.06),
-                                         .init(color: .black, location: 0.92), .init(color: .clear, location: 1)],
-                                 startPoint: .top, endPoint: .bottom))
-            // A new song's lyrics start at the top, not where the last song's were scrolled to.
-            .id(text)
-        } else {
-            ContentUnavailableView("No Lyrics", systemImage: "quote.bubble",
-                                   description: Text("This song has no lyrics saved in its file."))
-        }
-    }
 }
 
 /// Where the sound is going (iPhone, AirPods, a Bluetooth speaker…), shown like Apple Music's AirPlay button.

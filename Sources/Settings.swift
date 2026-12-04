@@ -472,8 +472,7 @@ struct LibraryStat: View {
 private struct AboutFooter: View {
     var body: some View {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "1.0"
-        let build = info?["CFBundleVersion"] as? String ?? "1"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "2.0"
         VStack(spacing: 8) {
             Image("AppLogo")
                 .resizable()
@@ -481,7 +480,7 @@ private struct AboutFooter: View {
                 .clipShape(.rect(cornerRadius: 13, style: .continuous))
                 .accessibilityHidden(true)
             Text("Pulse").font(.headline)
-            Text("Version \(version) (\(build))").font(.footnote).foregroundStyle(.secondary)
+            Text("Version \(version)").font(.footnote).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 4)
