@@ -69,6 +69,13 @@ struct RootView: View {
             // Full screen like Apple Music: the cover color runs up under the notch.
             .fullScreenCover(isPresented: $showNow) { NowPlayingView(isPresented: $showNow) }
             .modifier(DeleteConfirm(active: !showNow))
+            // Files an import had to skip, so nothing disappears without a word.
+            .alert("Not Everything Was Added", isPresented: Binding(get: { player.importNotice != nil },
+                                                                   set: { if !$0 { player.importNotice = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(player.importNotice ?? "")
+            }
             // "Open with" from Files, AirDrop or the share sheet.
             .onOpenURL { url in Task { await player.importFiles([url]) } }
             .onChange(of: phase) { _, p in
@@ -457,8 +464,13 @@ struct SongList: View {
             // Apple Music's Play / Shuffle buttons. They play exactly the songs shown (favorites only, search, sort).
             if !tracks.isEmpty {
                 HStack(spacing: 16) {
-                    Button { Haptic.tap(.medium); player.playAll(tracks, shuffled: false) } label: { BigButtonLabel(title: "Play", icon: "play.fill") }
-                    Button { Haptic.tap(.medium); player.playAll(tracks, shuffled: true) } label: { BigButtonLabel(title: "Shuffle", icon: "shuffle") }
+                    // The tap that closes a song's ⋯ menu must not start playback (same guard as the rows).
+                    Button {
+                        if !MenuGuard.swallowTap() { Haptic.tap(.medium); player.playAll(tracks, shuffled: false) }
+                    } label: { BigButtonLabel(title: "Play", icon: "play.fill") }
+                    Button {
+                        if !MenuGuard.swallowTap() { Haptic.tap(.medium); player.playAll(tracks, shuffled: true) }
+                    } label: { BigButtonLabel(title: "Shuffle", icon: "shuffle") }
                 }
                 .buttonStyle(RowPressStyle())
                 // Same side margins as the covers below, and Apple Music's gap before the first song.
@@ -989,12 +1001,24 @@ struct NowPlayingView: View {
 /// hands it to the song list behind for a moment, and the time, Wi-Fi and battery blink off.
 struct StatusBarOwner: UIViewControllerRepresentable {
     final class Probe: UIViewController {
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            claim()
+        }
+
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
+            claim()
+        }
+
+        private func claim() {
             var top: UIViewController = self
             while let p = top.parent { top = p }
-            guard top.presentingViewController != nil, !top.modalPresentationCapturesStatusBarAppearance else { return }
-            top.modalPresentationCapturesStatusBarAppearance = true
+            guard top.presentingViewController != nil else { return }
+            // The player is always dark, so it's dark for UIKit too: white status bar text (and dark menus/dialogs)
+            // even with the phone in Light Mode, where the clock and battery used to be black on the dark player.
+            if top.overrideUserInterfaceStyle != .dark { top.overrideUserInterfaceStyle = .dark }
+            if !top.modalPresentationCapturesStatusBarAppearance { top.modalPresentationCapturesStatusBarAppearance = true }
             top.setNeedsStatusBarAppearanceUpdate()
         }
     }
@@ -1024,6 +1048,8 @@ struct LyricsView: View {
             .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.06),
                                          .init(color: .black, location: 0.92), .init(color: .clear, location: 1)],
                                  startPoint: .top, endPoint: .bottom))
+            // A new song's lyrics start at the top, not where the last song's were scrolled to.
+            .id(text)
         } else {
             ContentUnavailableView("No Lyrics", systemImage: "quote.bubble",
                                    description: Text("This song has no lyrics saved in its file."))
@@ -1098,6 +1124,7 @@ struct RoutePicker: UIViewRepresentable {
 /// so the song you hold gets a soft see-through highlight and only moves up and down, like Apple Music.
 struct QueueList: View {
     @Environment(Player.self) private var player
+    @AppStorage("coverColor") private var coverColor = true
     @State private var drag: QueueDrag?
     @State private var target = 0
     @State private var geo = QueueScroll()
@@ -1110,7 +1137,9 @@ struct QueueList: View {
     var body: some View {
         let up = player.upcoming
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            // A plain VStack (Up Next is capped at 100 rows): a lazy one dropped the held row once auto-scroll carried
+            // it off screen, which cancelled the drag halfway and dropped the song in the wrong place.
+            VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
                     QueuePill(systemImage: "shuffle", on: player.shuffle) { Haptic.select(); player.toggleShuffle() }
                         .accessibilityLabel("Shuffle")
@@ -1130,7 +1159,7 @@ struct QueueList: View {
                     }
                     .padding(.leading, 24).padding(.trailing, 20).padding(.top, 14).padding(.bottom, 6)
                     ForEach(Array(player.upNext.enumerated()), id: \.offset) { i, t in
-                        row(t, index: i, part: .next, count: player.upNext.count) { player.playFromQueue(at: i) }
+                        row(t, index: i, part: .next, count: player.upNext.count) { player.playFromQueue(t, at: i) }
                     }
                 }
 
@@ -1161,15 +1190,15 @@ struct QueueList: View {
         let y = offset(part, i)
         let song = Button { Haptic.tap(); play() } label: { QueueRow(track: t) }
             .accessibilityActions {
-                if i > 0 { Button("Move Up") { commit(part, from: i, to: i - 1) } }
-                if i < count - 1 { Button("Move Down") { commit(part, from: i, to: i + 1) } }
+                if i > 0 { Button("Move Up") { commit(part, from: i, to: i - 1, track: t) } }
+                if i < count - 1 { Button("Move Down") { commit(part, from: i, to: i + 1, track: t) } }
             }
         return HStack(spacing: 0) {
             if part == .next {
                 song.contextMenu {
                     Button("Remove from Queue", systemImage: "minus.circle") {
                         Haptic.tap()
-                        player.removeFromQueue(IndexSet(integer: i))
+                        player.removeFromQueue(t, at: i)
                     }
                 }
             } else {
@@ -1180,14 +1209,22 @@ struct QueueList: View {
                 .foregroundStyle(.white.opacity(0.45))
                 .frame(width: 44, height: Self.rowHeight)
                 .contentShape(.rect)
-                .gesture(handleDrag(part, i, count))
+                .gesture(handleDrag(part, i, count, t))
                 .accessibilityHidden(true)
         }
         .padding(.leading, 24)
         .padding(.trailing, 14)
         .frame(height: Self.rowHeight)
-        .background(.white.opacity(held ? 0.14 : 0))
-        .shadow(color: .black.opacity(held ? 0.22 : 0), radius: 10, y: 4)
+        .background {
+            // The lifted song gets a solid card (a see-through one let the rows it passed show through its text),
+            // and only the card casts the shadow, not every letter and icon.
+            if held {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(liftColor)
+                    .shadow(color: .black.opacity(0.3), radius: 12, y: 5)
+                    .padding(.horizontal, 10)
+            }
+        }
         .offset(y: y)
         // The held song sticks to your finger; the others slide out of its way.
         .animation(held && drag?.dropping != true ? nil : .snappy(duration: 0.22), value: y)
@@ -1202,12 +1239,17 @@ struct QueueList: View {
         return 0
     }
 
-    private func handleDrag(_ part: QueuePart, _ i: Int, _ count: Int) -> some Gesture {
+    /// The player's own color, a little lighter: the lifted row reads as raised on any cover color.
+    private var liftColor: Color {
+        (coverColor ? player.background : Color(white: 0.32)).mix(with: .white, by: 0.16)
+    }
+
+    private func handleDrag(_ part: QueuePart, _ i: Int, _ count: Int, _ t: Track) -> some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .named("queue"))
             .updating($holding) { _, s, _ in s = true }
             .onChanged { v in
                 if drag == nil {
-                    drag = QueueDrag(part: part, from: i, startY: geo.y)
+                    drag = QueueDrag(part: part, from: i, track: t, startY: geo.y)
                     target = i
                     Haptic.tap()
                     startAutoScroll(count)
@@ -1262,13 +1304,16 @@ struct QueueList: View {
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) {
-                if to != d.from { commit(d.part, from: d.from, to: to) }
+                if to != d.from { commit(d.part, from: d.from, to: to, track: d.track) }
                 drag = nil
             }
         }
     }
 
-    private func commit(_ part: QueuePart, from: Int, to: Int) {
+    private func commit(_ part: QueuePart, from: Int, to: Int, track t: Track) {
+        let list = part == .next ? player.upNext : player.upcoming
+        // The queue moved on since this row was drawn: never move a different song.
+        guard list.indices.contains(from), list[from] == t else { return }
         let dest = to > from ? to + 1 : to
         if part == .next { player.moveQueue(IndexSet(integer: from), dest) } else { player.moveUpcoming(IndexSet(integer: from), dest) }
     }
@@ -1279,6 +1324,8 @@ enum QueuePart { case next, upcoming }
 struct QueueDrag {
     let part: QueuePart
     let from: Int
+    /// The song being moved, checked again before the move is made.
+    let track: Track
     /// Scroll position when the drag began: the list can scroll under your finger while you hold.
     let startY: CGFloat
     var moved: CGFloat = 0
@@ -1440,6 +1487,8 @@ struct ScrubBar: View {
 struct VolumeBar: View {
     @State private var volume: Double?
     @State private var dragging = false
+    /// Bumped by every drag, so an older drag's delayed "stop ignoring" can't cut into a newer one.
+    @State private var dragGen = 0
     @State private var host = VolumeHost()
 
     var body: some View {
@@ -1450,15 +1499,18 @@ struct VolumeBar: View {
                 let old = volume ?? 0.5
                 if (v <= 0 && old > 0) || (v >= 1 && old < 1) { Haptic.select() }
                 dragging = true
+                dragGen &+= 1
                 volume = v
                 host.set(Float(v))
             } onEnd: { v in
                 volume = v
                 host.set(Float(v))
+                dragGen &+= 1
+                let gen = dragGen
                 // Late reports from the drag can still arrive for a moment: keep ignoring them briefly.
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(350))
-                    dragging = false
+                    if gen == dragGen { dragging = false }
                 }
             }
             Image(systemName: "speaker.wave.3.fill")
@@ -1542,138 +1594,6 @@ struct PressStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.88 : 1)
             .animation(.spring(duration: 0.2), value: configuration.isPressed)
             .frame(maxWidth: .infinity)
-    }
-}
-
-// MARK: - Settings
-
-/// The gear button. Listening Stats lives here now, plus playback options and stats backup.
-struct SettingsView: View {
-    @Environment(Player.self) private var player
-    @Environment(\.dismiss) private var dismiss
-    @AppStorage("alwaysShuffle") private var alwaysShuffle = false
-    @AppStorage("crossfade") private var crossfade = 0.0
-    @AppStorage("haptics") private var haptics = true
-    @AppStorage("coverColor") private var coverColor = true
-    @State private var exporting = false
-    @State private var exportDoc: StatsDocument?
-    @State private var importing = false
-    @State private var pendingImport: ListenStats?
-    @State private var importFailed = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    NavigationLink { StatsView() } label: {
-                        Label("Listening Stats", systemImage: "chart.bar.fill")
-                    }
-                    Button {
-                        player.logListening()
-                        exportDoc = StatsDocument(data: player.stats.exported())
-                        exporting = true
-                    } label: { SettingsLabel(title: "Export Stats", icon: "square.and.arrow.up") }
-                    .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .json,
-                                  defaultFilename: "Pulse Listening Stats \(Date.now.formatted(.iso8601.year().month().day()))") { r in
-                        if case .success = r { Haptic.success() }
-                    }
-                    Button { importing = true } label: { SettingsLabel(title: "Import Stats", icon: "square.and.arrow.down") }
-                        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { r in
-                            guard case .success(let url) = r else { return }
-                            let ok = url.startAccessingSecurityScopedResource()
-                            defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                            if let data = try? Data(contentsOf: url), let s = ListenStats.imported(from: data) {
-                                pendingImport = s
-                            } else {
-                                importFailed = true
-                            }
-                        }
-                } header: {
-                    Text("Listening")
-                } footer: {
-                    Text("Export saves your stats as a file (Files, iCloud Drive, AirDrop). Import brings them back, on this iPhone or a new one.")
-                }
-
-                Section {
-                    Toggle(isOn: $alwaysShuffle) { Label("Always Shuffle", systemImage: "shuffle") }
-                    // Like Settings → Music → Crossfade: the slider gets its own line with end labels,
-                    // so it starts clear of the icon instead of under it.
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Label("Crossfade", systemImage: "wave.3.right")
-                            Spacer()
-                            Text(crossfade < 1 ? "Off" : "\(Int(crossfade)) s").foregroundStyle(.secondary).monospacedDigit()
-                        }
-                        Slider(value: $crossfade, in: 0...12, step: 1) {
-                            Text("Crossfade")
-                        } minimumValueLabel: {
-                            Text("Off").font(.footnote).foregroundStyle(.secondary)
-                        } maximumValueLabel: {
-                            Text("12 s").font(.footnote).foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                } header: {
-                    Text("Playback")
-                } footer: {
-                    Text("Always Shuffle: every song you tap plays in shuffle, and Pulse opens with shuffle on. Crossfade blends the end of each song into the next; Off plays songs gapless, back to back.")
-                }
-
-                Section {
-                    Toggle(isOn: $haptics) { Label("Haptics", systemImage: "iphone.radiowaves.left.and.right") }
-                    Toggle(isOn: $coverColor) { Label("Player Color from Cover", systemImage: "paintpalette") }
-                } header: {
-                    Text("Look and Feel")
-                } footer: {
-                    Text("Turn off Player Color from Cover for a plain gray player.")
-                }
-
-                Section {
-                    LabeledContent("Songs", value: "\(player.tracks.count)")
-                    LabeledContent("Favorites", value: "\(player.favorites.count)")
-                    LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0")
-                } header: {
-                    Text("About")
-                }
-            }
-            .tint(.pulse)
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", systemImage: "checkmark") { dismiss() }
-                }
-            }
-            .confirmationDialog("Import Listening Stats?",
-                                isPresented: Binding(get: { pendingImport != nil }, set: { if !$0 { pendingImport = nil } }),
-                                titleVisibility: .visible, presenting: pendingImport) { s in
-                Button("Add to My Stats") { player.importStats(s, merge: true); Haptic.success() }
-                Button("Replace My Stats", role: .destructive) { player.importStats(s, merge: false); Haptic.success() }
-            } message: { s in
-                Text("This file has \(StatsView.time(s.seconds)) of listening and \(s.plays) plays.")
-            }
-            .alert("Can't Import", isPresented: $importFailed) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text("That file isn't a Pulse listening stats export.")
-            }
-        }
-        .onAppear { player.logListening() }
-        .onChange(of: alwaysShuffle) { _, on in
-            Haptic.select()
-            if on, !player.shuffle { player.toggleShuffle() }
-        }
-        .onChange(of: haptics) { Haptic.select() }
-        .onChange(of: crossfade) { Haptic.select() }
-        .onChange(of: coverColor) { Haptic.select() }
-    }
-}
-
-/// A Settings action row: accent icon, normal white text, like the system Settings app (not all red).
-struct SettingsLabel: View {
-    let title: String, icon: String
-    var body: some View {
-        Label { Text(title).foregroundStyle(Color.primary) } icon: { Image(systemName: icon) }
     }
 }
 
