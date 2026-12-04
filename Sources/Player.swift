@@ -283,8 +283,28 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var meterHigh: Float = -10
     @ObservationIgnored private var meterHistory: [Float] = [0, 0, 0, 0, 0]
     @ObservationIgnored private var spectrum = Spectrum()
-    @ObservationIgnored private let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    @ObservationIgnored private let dir = Player.musicFolder()
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "caf"]
+
+    /// Songs live in a private folder inside the app (Library/Application Support/Music) that the Files app can't see.
+    /// Older versions kept them in Documents, which Files shows: those are moved over once.
+    /// A move is a rename on the same disk: the very same files, same quality, same "added" date.
+    nonisolated private static func musicFolder() -> URL {
+        let fm = FileManager.default
+        let music = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Music", isDirectory: true)
+        try? fm.createDirectory(at: music, withIntermediateDirectories: true)
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        for folder in [docs, docs.appendingPathComponent("Inbox", isDirectory: true)] {
+            let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+            for u in files where exts.contains(u.pathExtension.lowercased()) {
+                let dest = music.appendingPathComponent(u.lastPathComponent, isDirectory: false)
+                // Never overwrite: a clash leaves the old file where it is.
+                if !fm.fileExists(atPath: dest.path) { try? fm.moveItem(at: u, to: dest) }
+            }
+        }
+        return music
+    }
 
     var time: TimeInterval { audio?.currentTime ?? 0 }
     var duration: TimeInterval { audio?.duration ?? 0 }
@@ -414,15 +434,19 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     nonisolated private static func copyIn(_ urls: [URL], to dir: URL) {
         let fm = FileManager.default
-        // AirDrop / share sheet files land in Documents/Inbox: move those (no second copy left behind).
-        let inbox = dir.appendingPathComponent("Inbox", isDirectory: true).resolvingSymlinksInPath().path
+        // AirDrop / share sheet copies land in an "Inbox" folder inside the app (Documents/Inbox or tmp/…-Inbox):
+        // move those (no second copy left behind). Anything else (Files, iCloud Drive) is copied, the original stays.
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+        var inboxes = Set<URL>()
         func size(_ u: URL) -> Int { (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1 }
         // Only formats the library can show, so nothing gets copied in and then "vanishes".
         for u in urls where exts.contains(u.pathExtension.lowercased()) {
             let ok = u.startAccessingSecurityScopedResource()
             defer { if ok { u.stopAccessingSecurityScopedResource() } }
             let src = u.resolvingSymlinksInPath()
-            let fromInbox = src.deletingLastPathComponent().path == inbox
+            let parent = src.deletingLastPathComponent()
+            let fromInbox = parent.lastPathComponent.hasSuffix("Inbox") && src.path.hasPrefix(home)
+            if fromInbox { inboxes.insert(parent) }
             let base = u.deletingPathExtension().lastPathComponent, ext = u.pathExtension
             var dest = dir.appendingPathComponent(u.lastPathComponent, isDirectory: false)
             var n = 1, dup = false
@@ -440,8 +464,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 try? fm.copyItem(at: u, to: dest)
             }
         }
-        // Don't leave an empty "Inbox" folder showing in the Files app.
-        if (try? fm.contentsOfDirectory(atPath: inbox))?.isEmpty == true { try? fm.removeItem(atPath: inbox) }
+        // Don't leave empty "Inbox" folders behind.
+        for i in inboxes where (try? fm.contentsOfDirectory(atPath: i.path))?.isEmpty == true { try? fm.removeItem(at: i) }
     }
 
     func delete(_ t: Track) {

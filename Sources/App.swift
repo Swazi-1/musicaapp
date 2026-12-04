@@ -62,7 +62,7 @@ struct RootView: View {
             // "Open with" from Files, AirDrop or the share sheet.
             .onOpenURL { url in Task { await player.importFiles([url]) } }
             .onChange(of: phase) { _, p in
-                // Pick up songs dropped into the app's folder from Files or a computer.
+                // Pick up songs that arrived while away (an "Open with" that was still copying).
                 if p == .active { Task { await player.reload() } }
                 if p == .background { player.saveState() }
             }

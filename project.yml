@@ -15,7 +15,6 @@ targets:
         CFBundleDisplayName: Pulse
         UIBackgroundModes: [audio]
         UILaunchScreen: {}
-        UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleDocumentTypes:
           - CFBundleTypeName: Audio
