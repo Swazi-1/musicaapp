@@ -297,7 +297,8 @@ struct StatsView: View {
         for (k, v) in s.songs {
             if let t = byName[k] { all.append(TopSong(track: t, seconds: v, plays: s.songPlays[k] ?? 0)) }
         }
-        all.sort { (a: TopSong, b: TopSong) -> Bool in a.seconds > b.seconds }
+        // Rank by plays like Apple Music Replay, so a short song played a lot isn't beaten by one long song.
+        all.sort { (a: TopSong, b: TopSong) -> Bool in a.plays != b.plays ? a.plays > b.plays : a.seconds > b.seconds }
         let songs: [TopSong] = Array(all.prefix(5))
         var week: [DayBar] = []
         for i in stride(from: 6, through: 0, by: -1) {
@@ -372,7 +373,10 @@ struct StatsView: View {
                             }
                             .lineLimit(1)
                             Spacer(minLength: 8)
-                            Text(Self.time(e.seconds)).font(.subheadline).foregroundStyle(.secondary)
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text(e.plays == 1 ? "1 play" : "\(e.plays) plays").font(.subheadline)
+                                Text(Self.time(e.seconds)).font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
