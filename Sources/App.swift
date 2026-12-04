@@ -659,6 +659,12 @@ struct NowPlayingView: View {
         .onChange(of: player.current) { _, now in
             if now == nil { isPresented = false }
         }
+        // Like Apple Music: a song without lyrics goes back to the cover instead of showing "No Lyrics".
+        .onChange(of: player.lyrics == nil && !player.lyricsLoading) { _, none in
+            if none, pane == .lyrics, player.current != nil {
+                withAnimation(.spring(duration: 0.4, bounce: 0.15)) { pane = .art }
+            }
+        }
     }
 
     /// Down only. Sliders, buttons and the lists inside keep their own touches.
@@ -744,8 +750,9 @@ struct NowPlayingView: View {
                     .matchedGeometryEffect(id: "smallArt", in: ns)
             }
             VStack(alignment: .leading, spacing: small ? 0 : 2) {
-                Text(player.current?.title ?? "").font(small ? .headline : .title3.bold())
-                Text(player.current?.artist ?? "").font(small ? .subheadline : .title3).foregroundStyle(.white.opacity(0.6))
+                MarqueeText(text: player.current?.title ?? "", font: small ? .headline : .title3.bold())
+                MarqueeText(text: player.current?.artist ?? "", font: small ? .subheadline : .title3)
+                    .foregroundStyle(.white.opacity(0.6))
             }
             .lineLimit(1)
             Spacer(minLength: 0)
@@ -836,6 +843,67 @@ struct NowPlayingView: View {
                 .accessibilityLabel("Queue")
                 .frame(maxWidth: .infinity)
         }
+    }
+}
+
+/// A line that slides along when it's too long to fit, like Apple Music's player: waits, glides through once with a
+/// copy following, waits again. Short text just sits still (no timer at all then).
+struct MarqueeText: View {
+    let text: String
+    let font: Font
+    @State private var textWidth: CGFloat = 0
+    @State private var boxWidth: CGFloat = 0
+    @State private var offset: CGFloat = 0
+    private let gap: CGFloat = 40
+
+    private struct Run: Hashable { let text: String; let over: Bool; let width: CGFloat }
+
+    var body: some View {
+        let over = boxWidth > 0 && textWidth > boxWidth + 1
+        Text(text)
+            .font(font)
+            .lineLimit(1)
+            .hidden()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { boxWidth = $0 }
+            .overlay(alignment: .leading) {
+                HStack(spacing: gap) {
+                    Text(text)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth = $0 }
+                    if over { Text(text).accessibilityHidden(true) }
+                }
+                .font(font)
+                .lineLimit(1)
+                .fixedSize()
+                .offset(x: offset)
+            }
+            // Soft edges only while it slides, so the text never looks cut by a hard line.
+            .mask {
+                LinearGradient(stops: [.init(color: over && offset < 0 ? .clear : .black, location: 0),
+                                       .init(color: .black, location: over ? 0.05 : 0),
+                                       .init(color: .black, location: over ? 0.92 : 1),
+                                       .init(color: over ? .clear : .black, location: 1)],
+                               startPoint: .leading, endPoint: .trailing)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(text)
+            .task(id: Run(text: text, over: over, width: textWidth)) {
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { offset = 0 }
+                guard over else { return }
+                let dist = textWidth + gap
+                let dur = Double(dist / 32)
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(2.5))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.linear(duration: dur)) { offset = -dist }
+                    try? await Task.sleep(for: .seconds(dur))
+                    guard !Task.isCancelled else { return }
+                    // The copy now sits exactly where the text started: jump back without a visible move.
+                    withTransaction(t) { offset = 0 }
+                }
+            }
     }
 }
 
@@ -990,6 +1058,12 @@ struct QueueList: View {
             .padding(.bottom, 12)
         }
         .scrollPosition($scroll)
+        // Rows fade out softly at the top and bottom instead of being sliced off under the header.
+        .mask {
+            LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.05),
+                                   .init(color: .black, location: 0.94), .init(color: .clear, location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+        }
         .onScrollGeometryChange(for: QueueScroll.self) {
             QueueScroll(y: $0.contentOffset.y, view: $0.containerSize.height, content: $0.contentSize.height)
         } action: { _, g in geo = g }

@@ -50,6 +50,11 @@ struct StatsView: View {
         let streak = Self.streak(s)
         let longest = max(streak, Self.longestStreak(s))
         let best = s.days.max { $0.value < $1.value }
+        // Songs that could use a play: never played yet, or not for two weeks.
+        let never = player.tracks.filter { s.songs[$0.url.lastPathComponent] == nil }
+        let forgotten = player.tracks.filter { t in
+            s.lastPlayed[t.url.lastPathComponent].map { $0.timeIntervalSinceNow < -14 * 86400 } ?? false
+        }
         // Best-loved song of an artist, for their picture.
         func cover(_ artist: String) -> URL? {
             player.tracks.filter { ($0.artist.isEmpty ? "Unknown Artist" : $0.artist) == artist }
@@ -85,9 +90,13 @@ struct StatsView: View {
                 }
             }
 
-            if s.hours.values.reduce(0, +) >= 60 {
-                SettingsGroup("When You Listen", footer: "Counted from this update on.") {
-                    SettingsCard { TimeOfDayCard(hours: s.hours) }
+            SettingsGroup("Rediscover", footer: "▶ shuffles them. Good for songs you forgot you added.") {
+                SettingsCard {
+                    RediscoverRow(icon: "sparkles", colors: [.teal, .blue], title: "Never Played",
+                                  empty: "You've played every song", songs: never)
+                    CardDivider()
+                    RediscoverRow(icon: "clock.arrow.circlepath", colors: [.orange, .pink], title: "Not Heard in 2 Weeks",
+                                  empty: "Nothing waiting", songs: forgotten)
                 }
             }
 
@@ -179,11 +188,11 @@ struct StatsView: View {
         .padding(.bottom, 30)
     }
 
-    /// "12.4 hr" for the big number, minutes below an hour.
+    /// "3h 15m" for the big number: rounded like time(), so it matches Daily Average and Best Day
+    /// ("3,2 hr" next to "3 hrs, 15 min" looked wrong).
     static func big(_ sec: Double) -> String {
-        let h = sec / 3600
-        if h < 1 { return time(sec) }
-        return "\(h.formatted(.number.precision(.fractionLength(h < 100 ? 1 : 0)))) hr"
+        if sec < 60 { return "<1 min" }
+        return Duration.seconds(sec).formatted(.units(allowed: [.hours, .minutes], width: .narrow, maximumUnitCount: 2))
     }
 
     /// "3 hr, 12 min"
@@ -348,69 +357,37 @@ private struct RankNumber: View {
     }
 }
 
-/// Morning, afternoon, evening and night, from the hour each stretch of listening started.
-private struct DayPart {
-    let name: String
-    let phrase: String
-    let nickname: String
+/// A kind of song that could use a play, with a button that shuffles them.
+private struct RediscoverRow: View {
+    @Environment(Player.self) private var player
     let icon: String
     let colors: [Color]
-    let hours: [Int]
-
-    static let all: [DayPart] = [
-        DayPart(name: "Morning", phrase: "in the morning", nickname: "an Early Bird",
-                icon: "sunrise.fill", colors: [.yellow, .orange], hours: Array(5...11)),
-        DayPart(name: "Afternoon", phrase: "in the afternoon", nickname: "a Daytime Listener",
-                icon: "sun.max.fill", colors: [.orange, .pink], hours: Array(12...16)),
-        DayPart(name: "Evening", phrase: "in the evening", nickname: "an Evening Listener",
-                icon: "sunset.fill", colors: [.pink, .purple], hours: Array(17...21)),
-        DayPart(name: "Night", phrase: "at night", nickname: "a Night Owl",
-                icon: "moon.stars.fill", colors: [.indigo, .blue], hours: [22, 23, 0, 1, 2, 3, 4]),
-    ]
-}
-
-private struct TimeOfDayCard: View {
-    let hours: [String: Double]
+    let title: String
+    let empty: String
+    let songs: [Track]
 
     var body: some View {
-        let parts = DayPart.all
-        let totals = parts.map { p in p.hours.reduce(0) { $0 + (hours[String($1)] ?? 0) } }
-        let sum = max(totals.reduce(0, +), 1)
-        let best = totals.indices.max { totals[$0] < totals[$1] } ?? 0
-        VStack(spacing: 0) {
+        HStack(spacing: 14) {
+            IconTile(systemImage: icon, colors: colors)
             VStack(alignment: .leading, spacing: 2) {
-                Text("You're \(parts[best].nickname)").font(.headline)
-                Text("Most of your music plays \(parts[best].phrase).").font(.footnote).foregroundStyle(.secondary)
+                Text(title)
+                Text(songs.isEmpty ? empty : songs.count == 1 ? "1 song" : "\(songs.count) songs")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 14)
-            ForEach(parts.indices, id: \.self) { i in
-                CardDivider()
-                HStack(spacing: 14) {
-                    IconTile(systemImage: parts[i].icon, colors: parts[i].colors)
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(parts[i].name).fontWeight(i == best ? .semibold : .regular)
-                            Spacer(minLength: 8)
-                            Text((totals[i] / sum).formatted(.percent.precision(.fractionLength(0))))
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Capsule()
-                            .fill(Color.primary.opacity(0.08))
-                            .frame(height: 6)
-                            .overlay(alignment: .leading) {
-                                GeometryReader { g in
-                                    Capsule()
-                                        .fill(i == best ? AnyShapeStyle(Color.pulse.gradient) : AnyShapeStyle(Color.pulse.opacity(0.45)))
-                                        .frame(width: totals[i] > 0 ? max(6, g.size.width * totals[i] / sum) : 0)
-                                }
-                            }
-                    }
-                }
-                .padding(.vertical, 12)
-                .accessibilityElement(children: .combine)
+            Spacer(minLength: 8)
+            Button("Shuffle \(title)", systemImage: "play.fill") {
+                Haptic.tap(.medium)
+                player.playAll(songs, shuffled: true)
             }
+            .labelStyle(.iconOnly)
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(.white)
+            .frame(width: 36, height: 36)
+            .background(Color.pulse, in: .circle)
+            .buttonStyle(CardPressStyle())
+            .disabled(songs.isEmpty)
+            .opacity(songs.isEmpty ? 0.35 : 1)
         }
+        .padding(.vertical, 12)
     }
 }
