@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import Charts
 import Combine
 import MediaPlayer
@@ -33,6 +34,17 @@ struct RootView: View {
                             .frame(height: 52)
                             .contentShape(.capsule)
                             .onTapGesture { if !MenuGuard.swallowTap() { showNow = true } }
+                            // Like Apple Music: swipe left/right to skip, swipe up to open the player.
+                            .gesture(DragGesture(minimumDistance: 20).onEnded { v in
+                                let dx = v.translation.width, dy = v.translation.height
+                                if dy < -40, abs(dy) > abs(dx) {
+                                    Haptic.tap()
+                                    showNow = true
+                                } else if abs(dx) > 60, abs(dx) > abs(dy) {
+                                    Haptic.tap()
+                                    if dx < 0 { player.next() } else { player.prev(restart: false) }
+                                }
+                            })
                             .glassEffect(.regular.interactive(), in: .capsule)
                             .padding(.horizontal, 14)
                             .padding(.top, 8)
@@ -44,7 +56,8 @@ struct RootView: View {
         }
         .animation(.snappy, value: playing)
             .background(MenuTouchWatcherInstaller())
-            .sheet(isPresented: $showNow) { NowPlayingView() }
+            // Full screen like Apple Music: the cover color runs up under the notch.
+            .fullScreenCover(isPresented: $showNow) { NowPlayingView(isPresented: $showNow) }
             .modifier(DeleteConfirm(active: !showNow))
             // "Open with" from Files, AirDrop or the share sheet.
             .onOpenURL { url in Task { await player.importFiles([url]) } }
@@ -54,6 +67,17 @@ struct RootView: View {
                 if p == .background { player.saveState() }
             }
     }
+}
+
+/// One place for all haptics, so the Settings switch turns every one of them off.
+@MainActor enum Haptic {
+    private static var on: Bool { UserDefaults.standard.object(forKey: "haptics") as? Bool ?? true }
+    static func tap(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
+        if on { UIImpactFeedbackGenerator(style: style).impactOccurred() }
+    }
+    static func select() { if on { UISelectionFeedbackGenerator().selectionChanged() } }
+    static func success() { if on { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
+    static func warning() { if on { UINotificationFeedbackGenerator().notificationOccurred(.warning) } }
 }
 
 /// iOS lets a tap that closes a menu "fall through" to whatever is under it.
@@ -126,7 +150,7 @@ struct LibraryView: View {
     @AppStorage("sort") private var sort = SortMode.title
     @AppStorage("favoritesOnly") private var favoritesOnly = false
     @State private var importing = false
-    @State private var showStats = false
+    @State private var showSettings = false
     @State private var query = ""
 
     @State private var sortCache = SortCache()
@@ -157,7 +181,7 @@ struct LibraryView: View {
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Songs, artists")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Listening Stats", systemImage: "info") { showStats = true }
+                    Button("Settings", systemImage: "gearshape") { showSettings = true }
                 }
                 ToolbarItem {
                     Menu {
@@ -165,7 +189,8 @@ struct LibraryView: View {
                             Picker("Sort By", selection: $sort) {
                                 ForEach(SortMode.allCases) { Text($0.rawValue).tag($0) }
                             }
-                            Toggle("Favorites Only", systemImage: "star", isOn: $favoritesOnly)
+                            // Filled star when on, not just the checkmark.
+                            Toggle("Favorites Only", systemImage: favoritesOnly ? "star.fill" : "star", isOn: $favoritesOnly)
                         }
                         .tint(.primary) // white star, like the other menus
                     } label: {
@@ -181,7 +206,10 @@ struct LibraryView: View {
             .fileImporter(isPresented: $importing, allowedContentTypes: Player.exts.compactMap { UTType(filenameExtension: $0) }, allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r { Task { await player.importFiles(urls) } }
             }
-            .sheet(isPresented: $showStats) { StatsView() }
+            .sheet(isPresented: $showSettings) { SettingsView() }
+            .sheet(item: Binding(get: { player.infoTrack }, set: { player.infoTrack = $0 })) { SongStatsView(track: $0) }
+            .onChange(of: favoritesOnly) { Haptic.select() }
+            .onChange(of: sort) { Haptic.select() }
     }
 }
 
@@ -224,27 +252,19 @@ struct WeekChart: View {
 
 struct StatsView: View {
     @Environment(Player.self) private var player
-    @Environment(\.dismiss) private var dismiss
     @State private var confirmReset = false
 
     var body: some View {
         let s = player.stats
-        NavigationStack {
-            Group {
-                if s.seconds < 1 {
-                    ContentUnavailableView("No Listening Yet", systemImage: "chart.bar.fill",
-                                           description: Text("Play some music and your stats show up here."))
-                } else {
-                    content(s)
-                }
-            }
-            .navigationTitle("Listening Stats")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", systemImage: "checkmark") { dismiss() }
-                }
+        Group {
+            if s.seconds < 1 {
+                ContentUnavailableView("No Listening Yet", systemImage: "chart.bar.fill",
+                                       description: Text("Play some music and your stats show up here."))
+            } else {
+                content(s)
             }
         }
+        .navigationTitle("Listening Stats")
         // Count the song that's playing right now too.
         .onAppear { player.logListening() }
     }
@@ -351,7 +371,7 @@ struct StatsView: View {
                 Button("Reset Listening Stats", role: .destructive) { confirmReset = true }
                     // Pops up from the button itself, not the middle of the screen.
                     .confirmationDialog("Reset Listening Stats?", isPresented: $confirmReset, titleVisibility: .visible) {
-                        Button("Reset Stats", role: .destructive) { player.resetStats() }
+                        Button("Reset Stats", role: .destructive) { player.resetStats(); Haptic.warning() }
                     } message: {
                         Text("Your listening time, plays and top lists start over from zero.")
                     }
@@ -418,12 +438,21 @@ struct SongList: View {
     @Environment(Player.self) private var player
     let tracks: [Track]
     let empty: EmptyKind
-    @State private var queued = 0
 
     var body: some View {
         List {
+            // Apple Music's Play / Shuffle buttons. They play exactly the songs shown (favorites only, search, sort).
+            if !tracks.isEmpty {
+                HStack(spacing: 14) {
+                    Button { Haptic.tap(.medium); player.playAll(tracks, shuffled: false) } label: { BigButtonLabel(title: "Play", icon: "play.fill") }
+                    Button { Haptic.tap(.medium); player.playAll(tracks, shuffled: true) } label: { BigButtonLabel(title: "Shuffle", icon: "shuffle") }
+                }
+                .buttonStyle(RowPressStyle())
+                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
+                .listRowSeparator(.hidden)
+            }
             ForEach(tracks) { t in
-                TrackRow(track: t)
+                TrackRow(track: t, list: tracks)
                     .listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 8))
                     .listRowSeparator(t.id == tracks.first?.id ? .hidden : .automatic, edges: .top)
                     .contextMenu { TrackActions(track: t) }
@@ -432,7 +461,7 @@ struct SongList: View {
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
                         Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
                             player.playNext(t)
-                            queued += 1
+                            Haptic.success()
                         }
                         .tint(Color(red: 0.42, green: 0.47, blue: 0.96))
                     }
@@ -451,13 +480,24 @@ struct SongList: View {
             }
         }
         .listStyle(.plain)
-        .sensoryFeedback(.success, trigger: queued)
         .refreshable {
             // A refresh that ends instantly makes the title and list jump while your finger is still pulling.
             // Keep the spinner up for a moment, like Apple's apps do.
             let start = ContinuousClock.now
             await player.reload()
             try? await Task.sleep(until: start + .seconds(1), clock: .continuous)
+        }
+    }
+
+    struct BigButtonLabel: View {
+        let title: String, icon: String
+        var body: some View {
+            Label(title, systemImage: icon)
+                .font(.headline)
+                .foregroundStyle(.pink)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(Color(.secondarySystemFill), in: .rect(cornerRadius: 12))
+                .contentShape(.rect)
         }
     }
 
@@ -483,11 +523,15 @@ struct TrackActions: View {
     var body: some View {
         let fav = player.isFavorite(track)
         Section {
-            Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { player.playNext(track) }
-            Button("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") { player.addToQueue(track) }
+            Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") { player.playNext(track); Haptic.success() }
+            Button("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") { player.addToQueue(track); Haptic.success() }
         }
         Section {
-            Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star") { player.toggleFavorite(track) }
+            Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.slash" : "star.fill") {
+                player.toggleFavorite(track)
+                if fav { Haptic.tap() } else { Haptic.success() }
+            }
+            Button("Song Stats", systemImage: "chart.bar.xaxis") { player.infoTrack = track }
             ShareLink(item: track.url) { Label("Share Song", systemImage: "square.and.arrow.up") }
         }
         Section { DeleteSongButton(track: track) }
@@ -520,7 +564,7 @@ struct DeleteConfirm: ViewModifier {
             titleVisibility: .visible,
             presenting: player.pendingDelete
         ) { t in
-            Button("Delete Song", role: .destructive) { player.delete(t) }
+            Button("Delete Song", role: .destructive) { player.delete(t); Haptic.warning() }
         } message: { t in
             Text("“\(t.title)” will be removed from this iPhone.")
         }
@@ -531,6 +575,8 @@ struct DeleteConfirm: ViewModifier {
 struct TrackRow: View {
     @Environment(Player.self) private var player
     let track: Track
+    /// The list this row sits in: it's what plays after this song.
+    var list: [Track]? = nil
 
     var body: some View {
         HStack(spacing: 6) {
@@ -539,7 +585,7 @@ struct TrackRow: View {
                 .foregroundStyle(.secondary)
                 .opacity(player.isFavorite(track) ? 1 : 0)
                 .frame(width: 12)
-            Button { if !MenuGuard.swallowTap() { player.play(track) } } label: {
+            Button { if !MenuGuard.swallowTap() { player.play(track, in: list) } } label: {
                 HStack(spacing: 12) {
                     ArtworkView(url: track.url, size: 50, radius: 6)
                         .overlay { if player.current == track { PlayingBadge() } }
@@ -583,9 +629,10 @@ struct PlayingBadge: View {
             // Bars follow the song's actual loudness, ~12 times a second, only while playing and visible.
             TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !player.isPlaying || covered)) { _ in
                 let lv = player.meter()
+                // Apple Music style: 5 thin bars, bass on the left, treble on the right.
                 HStack(spacing: 2.5) {
-                    ForEach(0..<4, id: \.self) { i in
-                        Capsule().fill(.white).frame(width: 3, height: 4 + 18 * CGFloat(lv[i]))
+                    ForEach(0..<5, id: \.self) { i in
+                        Capsule().fill(.white.opacity(0.8)).frame(width: 2.5, height: 3 + 19 * CGFloat(lv[i]))
                     }
                 }
                 .animation(.easeOut(duration: 0.12), value: lv)
@@ -683,36 +730,119 @@ struct MiniPlayer: View {
 
 // MARK: - Full player
 
+enum PlayerPane { case art, lyrics, queue }
+
+/// Full screen like Apple Music: the color fills the whole screen (up under the notch), the grabber sits just below it,
+/// and you drag it down from anywhere outside the queue/lyrics list. Lyrics and the queue open inside the player.
 struct NowPlayingView: View {
     @Environment(Player.self) private var player
-    @Environment(\.dismiss) private var dismiss
-    @State private var showQueue = false
+    @Binding var isPresented: Bool
+    @AppStorage("coverColor") private var coverColor = true
+    @State private var pane = PlayerPane.art
     @State private var showSleep = false
+    @State private var drag: CGFloat = 0
+    @State private var closing = false
+    @GestureState private var dragging = false
+    @Namespace private var ns
+
+    private var bg: Color { coverColor ? player.background : Color(white: 0.32) }
 
     var body: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 20)
-            cover
-            Spacer(minLength: 20)
-            titleRow
-            ScrubBar().padding(.top, 18)
-            transport.padding(.vertical, 26)
-            VolumeBar()
-            bottomRow.padding(.top, 22).padding(.bottom, 8)
+            VStack(spacing: 0) {
+                Capsule()
+                    .fill(.white.opacity(0.4))
+                    .frame(width: 38, height: 5)
+                    .padding(.top, 6)
+                    .padding(.bottom, 4)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel("Close Player")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { close() }
+                if pane == .art {
+                    Spacer(minLength: 16)
+                    cover.padding(.horizontal, 30)
+                    Spacer(minLength: 16)
+                    titleRow(small: false).padding(.horizontal, 30)
+                } else {
+                    titleRow(small: true).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 6)
+                }
+            }
+            .contentShape(.rect)
+            .gesture(dismissDrag)
+
+            if pane != .art {
+                Group {
+                    if pane == .lyrics { LyricsView(text: player.lyrics) } else { QueueList() }
+                }
+                .frame(maxHeight: .infinity)
+                .transition(.opacity)
+            }
+
+            VStack(spacing: 0) {
+                ScrubBar().padding(.top, pane == .art ? 18 : 6)
+                transport.padding(.vertical, pane == .art ? 26 : 12)
+                VolumeBar()
+                bottomRow.padding(.top, 22).padding(.bottom, 8)
+            }
+            .padding(.horizontal, 30)
+            .contentShape(.rect)
+            .gesture(dismissDrag)
         }
-        .padding(.horizontal, 30)
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
-        .presentationDragIndicator(.visible)
-        .presentationBackground {
-            LinearGradient(colors: [player.background, player.background.mix(with: .black, by: 0.45)],
-                           startPoint: .top, endPoint: .bottom)
-                .animation(.easeInOut(duration: 0.6), value: player.background)
+        .background {
+            RoundedRectangle(cornerRadius: drag > 0 ? 40 : 0, style: .continuous)
+                .fill(LinearGradient(colors: [bg, bg.mix(with: .black, by: 0.45)], startPoint: .top, endPoint: .bottom))
+                .animation(.easeInOut(duration: 0.6), value: bg)
+                .ignoresSafeArea()
         }
-        .sheet(isPresented: $showQueue) { QueueView() }
-        .modifier(DeleteConfirm(active: !showQueue))
+        .offset(y: drag)
+        .onChange(of: dragging) { _, now in
+            if !now, !closing { withAnimation(.spring(duration: 0.35)) { drag = 0 } }
+        }
+        .presentationBackground(.clear)
+        .modifier(DeleteConfirm(active: true))
+        .onAppear { drag = 0; closing = false }
         .onChange(of: player.current) { _, now in
-            if now == nil { dismiss() }
+            if now == nil { isPresented = false }
+        }
+    }
+
+    /// Down only. Sliders, buttons and the lists inside keep their own touches.
+    private var dismissDrag: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .global)
+            .updating($dragging) { _, s, _ in s = true }
+            .onChanged { v in
+                guard !closing else { return }
+                if drag > 0 || (v.translation.height > 0 && v.translation.height > abs(v.translation.width)) {
+                    drag = max(0, v.translation.height)
+                }
+            }
+            .onEnded { v in
+                if drag > 140 || (drag > 20 && v.predictedEndTranslation.height > 450) { close() }
+            }
+    }
+
+    private func close() {
+        closing = true
+        withAnimation(.easeOut(duration: 0.25)) { drag = 1100 } completion: {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { isPresented = false }
+        }
+    }
+
+    private func setPane(_ p: PlayerPane) {
+        Haptic.select()
+        withAnimation(.spring(duration: 0.4, bounce: 0.15)) { pane = pane == p ? .art : p }
+    }
+
+    @ViewBuilder private var artImage: some View {
+        if let art = player.art {
+            Image(uiImage: art).resizable().scaledToFill()
+        } else {
+            ArtPlaceholder(symbolSize: pane == .art ? 90 : 22)
         }
     }
 
@@ -720,24 +850,27 @@ struct NowPlayingView: View {
     private var cover: some View {
         Color.clear
             .aspectRatio(1, contentMode: .fit)
-            .overlay {
-                if let art = player.art {
-                    Image(uiImage: art).resizable().scaledToFill()
-                } else {
-                    ArtPlaceholder(symbolSize: 90)
-                }
-            }
+            .overlay { artImage }
             .clipShape(.rect(cornerRadius: 12))
+            .matchedGeometryEffect(id: "art", in: ns)
             .shadow(color: .black.opacity(0.35), radius: player.isPlaying ? 28 : 10, y: player.isPlaying ? 16 : 6)
             .scaleEffect(player.isPlaying ? 1 : 0.78)
             .animation(.spring(response: 0.45, dampingFraction: 0.72), value: player.isPlaying)
     }
 
-    private var titleRow: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(player.current?.title ?? "").font(.title3.bold())
-                Text(player.current?.artist ?? "").font(.title3).foregroundStyle(.white.opacity(0.6))
+    private func titleRow(small: Bool) -> some View {
+        HStack(spacing: small ? 12 : 14) {
+            if small {
+                Color.clear
+                    .frame(width: 56, height: 56)
+                    .overlay { artImage }
+                    .clipShape(.rect(cornerRadius: 6))
+                    .matchedGeometryEffect(id: "art", in: ns)
+                    .onTapGesture { setPane(pane) }
+            }
+            VStack(alignment: .leading, spacing: small ? 0 : 2) {
+                Text(player.current?.title ?? "").font(small ? .headline : .title3.bold())
+                Text(player.current?.artist ?? "").font(small ? .subheadline : .title3).foregroundStyle(.white.opacity(0.6))
             }
             .lineLimit(1)
             Spacer(minLength: 0)
@@ -750,9 +883,15 @@ struct NowPlayingView: View {
             }
             if let t = player.current {
                 let fav = player.isFavorite(t)
-                Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.fill" : "star") { player.toggleFavorite(t) }
-                    .symbolEffect(.bounce, value: fav)
-                    .frame(width: 32, height: 32)
+                Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.fill" : "star") {
+                    if fav { Haptic.tap() } else { Haptic.success() }
+                    player.toggleFavorite(t)
+                }
+                .symbolEffect(.bounce, value: fav)
+                // A very soft glow, only while it's a favorite.
+                .shadow(color: .white.opacity(fav ? 0.55 : 0), radius: 3)
+                .animation(.easeInOut(duration: 0.25), value: fav)
+                .frame(width: 32, height: 32)
                 // Only what makes sense for the song that's already playing.
                 Menu {
                     Section {
@@ -773,11 +912,11 @@ struct NowPlayingView: View {
                 // Pops up from the ⋯ button, not from the middle of the cover.
                 .confirmationDialog("Sleep Timer", isPresented: $showSleep, titleVisibility: .visible) {
                     ForEach([15, 30, 45, 60], id: \.self) { m in
-                        Button(m == 60 ? "1 Hour" : "\(m) Minutes") { player.setSleepTimer(minutes: m) }
+                        Button(m == 60 ? "1 Hour" : "\(m) Minutes") { player.setSleepTimer(minutes: m); Haptic.success() }
                     }
-                    Button("End of Song") { player.sleepAtEndOfSong() }
+                    Button("End of Song") { player.sleepAtEndOfSong(); Haptic.success() }
                     if player.sleepActive {
-                        Button("Turn Off Timer", role: .destructive) { player.setSleepTimer(minutes: nil) }
+                        Button("Turn Off Timer", role: .destructive) { player.setSleepTimer(minutes: nil); Haptic.tap() }
                     }
                 } message: {
                     Text(player.sleepStatus ?? "The music fades out, then pauses.")
@@ -790,83 +929,214 @@ struct NowPlayingView: View {
         .animation(.snappy, value: player.sleepActive)
     }
 
+    /// Sized like Apple Music's (a bit smaller than before).
     private var transport: some View {
         HStack(spacing: 0) {
-            Button("Previous", systemImage: "backward.fill") { player.prev() }
-                .font(.system(size: 34))
-            Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") { player.toggle() }
-                .font(.system(size: 50))
-                .contentTransition(.symbolEffect(.replace))
-            Button("Next", systemImage: "forward.fill") { player.next() }
-                .font(.system(size: 34))
+            Button("Previous", systemImage: "backward.fill") { Haptic.tap(); player.prev() }
+                .font(.system(size: 30))
+            Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") {
+                Haptic.tap(.medium)
+                player.toggle()
+            }
+            .font(.system(size: 44))
+            .contentTransition(.symbolEffect(.replace))
+            Button("Next", systemImage: "forward.fill") { Haptic.tap(); player.next() }
+                .font(.system(size: 30))
         }
         .labelStyle(.iconOnly)
         .buttonStyle(PressStyle())
     }
 
+    /// Apple Music's row: Lyrics · AirPlay (with the speaker's name) · Queue. Shuffle and repeat live in the queue.
     private var bottomRow: some View {
         HStack(spacing: 0) {
-            ToggleIcon(systemImage: "shuffle", on: player.shuffle) { player.toggleShuffle() }
-                .accessibilityLabel("Shuffle")
+            ToggleIcon(systemImage: pane == .lyrics ? "quote.bubble.fill" : "quote.bubble", on: pane == .lyrics) { setPane(.lyrics) }
+                .opacity(player.lyrics == nil && pane != .lyrics ? 0.35 : 1)
+                .disabled(player.lyrics == nil && pane != .lyrics)
+                .accessibilityLabel("Lyrics")
                 .frame(maxWidth: .infinity)
-            ToggleIcon(systemImage: "list.bullet", on: false) { showQueue = true }
+            RouteButton()
+                .frame(maxWidth: .infinity)
+            ToggleIcon(systemImage: "list.bullet", on: pane == .queue) { setPane(.queue) }
                 .accessibilityLabel("Queue")
-                .frame(maxWidth: .infinity)
-            ToggleIcon(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) { player.cycleRepeat() }
-                .accessibilityLabel("Repeat")
-                .accessibilityValue(player.repeatMode == .one ? "One" : player.repeatMode == .all ? "All" : "Off")
                 .frame(maxWidth: .infinity)
         }
     }
 }
 
-/// Up Next: songs you queued, then the rest of the list in play order.
-struct QueueView: View {
+struct LyricsView: View {
+    let text: String?
+    var body: some View {
+        if let text {
+            ScrollView {
+                Text(text)
+                    .font(.title2.bold())
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 30)
+                    .padding(.vertical, 24)
+                    .textSelection(.enabled)
+            }
+            .scrollIndicators(.hidden)
+            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.06),
+                                         .init(color: .black, location: 0.92), .init(color: .clear, location: 1)],
+                                 startPoint: .top, endPoint: .bottom))
+        } else {
+            ContentUnavailableView("No Lyrics", systemImage: "quote.bubble",
+                                   description: Text("This song has no lyrics saved in its file."))
+        }
+    }
+}
+
+/// Where the sound is going (iPhone, AirPods, a Bluetooth speaker…), shown like Apple Music's AirPlay button.
+struct AudioRoute: Equatable {
+    let icon: String
+    let name: String?
+
+    static func current() -> AudioRoute {
+        guard let o = AVAudioSession.sharedInstance().currentRoute.outputs.first else { return AudioRoute(icon: "airplay.audio", name: nil) }
+        let n = o.portName, l = n.lowercased()
+        let icon: String
+        switch o.portType {
+        case .builtInSpeaker, .builtInReceiver: return AudioRoute(icon: sym("airplay.audio"), name: nil)
+        case .headphones: icon = "headphones"
+        case .airPlay: icon = "airplay.audio"
+        case .carAudio: icon = "car.fill"
+        case .HDMI: icon = "tv"
+        default:
+            icon = l.contains("airpods max") ? "airpods.max" : l.contains("airpods pro") ? "airpods.pro"
+                : l.contains("airpods") ? "airpods" : l.contains("beats") ? "beats.headphones" : "hifispeaker.fill"
+        }
+        return AudioRoute(icon: sym(icon), name: n)
+    }
+
+    /// Falls back if a symbol name doesn't exist on this iOS version.
+    private static func sym(_ name: String) -> String { UIImage(systemName: name) != nil ? name : "hifispeaker.fill" }
+}
+
+struct RouteButton: View {
+    @State private var route = AudioRoute.current()
+    var body: some View {
+        IconCircle(systemImage: route.icon, on: false)
+            // The real system picker sits on top, invisible, so a tap opens the AirPlay / Bluetooth list.
+            .overlay { RoutePicker() }
+            .overlay(alignment: .bottom) {
+                if let n = route.name {
+                    Text(n)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(maxWidth: 130)
+                        .offset(y: 16)
+                        .allowsHitTesting(false)
+                }
+            }
+            .accessibilityLabel(route.name.map { "Output: \($0)" } ?? "AirPlay")
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification).receive(on: DispatchQueue.main)) { _ in
+                route = AudioRoute.current()
+            }
+    }
+}
+
+struct RoutePicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let v = AVRoutePickerView()
+        v.tintColor = .clear
+        v.activeTintColor = .clear
+        v.prioritizesVideoDevices = false
+        return v
+    }
+    func updateUIView(_ v: AVRoutePickerView, context: Context) {}
+}
+
+/// The queue inside the player: shuffle and repeat on top, then Playing Next and Up Next.
+/// Every song has a ≡ handle: hold it and drag up or down to play it earlier or later.
+struct QueueList: View {
     @Environment(Player.self) private var player
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            List {
-                if let c = player.current {
-                    Section("Now Playing") { QueueRow(track: c) }
-                }
-                if !player.upNext.isEmpty {
-                    Section {
-                        ForEach(Array(player.upNext.enumerated()), id: \.offset) { i, t in
-                            Button { player.playFromQueue(at: i) } label: { QueueRow(track: t) }
-                        }
-                        .onDelete { player.removeFromQueue($0) }
-                        .onMove { player.moveQueue($0, $1) }
-                    } header: {
-                        HStack {
-                            Text("Playing Next")
-                            Spacer()
-                            Button("Clear") { player.clearQueue() }.font(.subheadline)
-                        }
+        List {
+            HStack(spacing: 10) {
+                QueuePill(systemImage: "shuffle", on: player.shuffle) { Haptic.select(); player.toggleShuffle() }
+                    .accessibilityLabel("Shuffle")
+                QueuePill(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) { Haptic.select(); player.cycleRepeat() }
+                    .accessibilityLabel("Repeat")
+                    .accessibilityValue(player.repeatMode == .one ? "One" : player.repeatMode == .all ? "All" : "Off")
+            }
+            .modifier(QueueRowStyle())
+
+            if !player.upNext.isEmpty {
+                Section {
+                    HStack {
+                        QueueHeader(text: "Playing Next")
+                        Spacer()
+                        Button("Clear") { Haptic.tap(); player.clearQueue() }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.7))
                     }
-                }
-                Section(player.shuffle ? "Up Next · Shuffled" : "Up Next") {
-                    ForEach(player.upcoming) { t in
-                        Button { player.jump(to: t) } label: { QueueRow(track: t) }
+                    .modifier(QueueRowStyle())
+                    ForEach(Array(player.upNext.enumerated()), id: \.offset) { i, t in
+                        Button { Haptic.tap(); player.playFromQueue(at: i) } label: { QueueRow(track: t) }
+                            .modifier(QueueRowStyle())
                     }
+                    .onMove { Haptic.select(); player.moveQueue($0, $1) }
+                    .onDelete { Haptic.tap(); player.removeFromQueue($0) }
                 }
             }
-            .listStyle(.plain)
-            .tint(.primary)
-            .navigationTitle("Queue")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Shuffle", systemImage: "shuffle") { player.toggleShuffle() }
-                        .tint(player.shuffle ? .pink : .primary)
+
+            Section {
+                QueueHeader(text: player.shuffle ? "Up Next · Shuffled" : "Up Next")
+                    .modifier(QueueRowStyle())
+                ForEach(player.upcoming) { t in
+                    Button { Haptic.tap(); player.jump(to: t) } label: { QueueRow(track: t) }
+                        .modifier(QueueRowStyle())
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", systemImage: "checkmark") { dismiss() }
-                }
+                .onMove { Haptic.select(); player.moveUpcoming($0, $1) }
             }
         }
-        .presentationDetents([.medium, .large])
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        // Always in edit mode: that's what shows the ≡ drag handles.
+        .environment(\.editMode, .constant(.active))
+        .buttonStyle(RowPressStyle())
+        .tint(.white)
+    }
+}
+
+struct QueueRowStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .listRowBackground(Color.clear)
+            .listRowSeparatorTint(.white.opacity(0.12))
+            .listRowInsets(EdgeInsets(top: 6, leading: 24, bottom: 6, trailing: 14))
+    }
+}
+
+struct QueueHeader: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.headline).foregroundStyle(.white.opacity(0.85))
+    }
+}
+
+/// Apple Music's queue buttons: a capsule that lights up when on.
+struct QueuePill: View {
+    let systemImage: String
+    let on: Bool
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(on ? Color.black.opacity(0.8) : .white)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(.white.opacity(on ? 0.85 : 0.14), in: .capsule)
+                .contentShape(.capsule)
+                .animation(.snappy(duration: 0.2), value: on)
+        }
+        .buttonStyle(ScaleStyle())
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
@@ -892,6 +1162,8 @@ struct SliderBar: View {
     let value: Double
     var relative = false
     var label = ""
+    /// Animate changes that don't come from your finger (volume buttons).
+    var glide = false
     let onChange: (Double) -> Void
     var onEnd: (Double) -> Void = { _ in }
     @State private var start: Double?
@@ -905,8 +1177,10 @@ struct SliderBar: View {
             ZStack(alignment: .leading) {
                 Rectangle().fill(.white.opacity(0.22))
                 Rectangle().fill(.white.opacity(live == nil ? 0.7 : 1)).frame(width: w * min(max(live ?? value, 0), 1))
+                    .animation(glide && live == nil ? .easeOut(duration: 0.3) : nil, value: value)
             }
-            .frame(height: live == nil ? 7 : 12)
+            // Thin like Apple Music's, fattens while you drag.
+            .frame(height: live == nil ? 6 : 11)
             .clipShape(.capsule)
             .frame(maxHeight: .infinity)
             .contentShape(.rect)
@@ -961,7 +1235,7 @@ struct ScrubBar: View {
                     Spacer()
                     Text("-" + fmt(dur - frac * dur))
                 }
-                .font(.caption.monospacedDigit().weight(.medium))
+                .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.white.opacity(0.5))
             }
         }
@@ -975,16 +1249,31 @@ struct ScrubBar: View {
 
 /// Our own bar drives the real system volume through a hidden MPVolumeView,
 /// which also keeps the volume pop-up from covering the player.
+/// Smooth like Apple Music: while you drag, the system's own (slightly late) volume reports are ignored so the
+/// bar never jumps back under your finger, and button presses make the bar glide instead of snap.
 struct VolumeBar: View {
     @State private var volume: Double?
+    @State private var dragging = false
     @State private var host = VolumeHost()
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "speaker.fill")
-            SliderBar(value: volume ?? Double(AVAudioSession.sharedInstance().outputVolume), relative: true, label: "Volume") { v in
+            SliderBar(value: volume ?? Double(AVAudioSession.sharedInstance().outputVolume), relative: true, label: "Volume", glide: true) { v in
+                // A tick when you hit silent or full, like the system slider.
+                let old = volume ?? 0.5
+                if (v <= 0 && old > 0) || (v >= 1 && old < 1) { Haptic.select() }
+                dragging = true
                 volume = v
                 host.set(Float(v))
+            } onEnd: { v in
+                volume = v
+                host.set(Float(v))
+                // Late reports from the drag can still arrive for a moment: keep ignoring them briefly.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    dragging = false
+                }
             }
             Image(systemName: "speaker.wave.3.fill")
         }
@@ -999,7 +1288,7 @@ struct VolumeBar: View {
         }
         // Volume changes may arrive on a background thread: hop to main explicitly (a main-only closure would trap).
         .onReceive(AVAudioSession.sharedInstance().publisher(for: \.outputVolume)) { @Sendable v in
-            Task { @MainActor in volume = Double(v) }
+            Task { @MainActor in if !dragging { volume = Double(v) } }
         }
     }
 }
@@ -1067,5 +1356,205 @@ struct PressStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.88 : 1)
             .animation(.spring(duration: 0.2), value: configuration.isPressed)
             .frame(maxWidth: .infinity)
+    }
+}
+
+// MARK: - Settings
+
+/// The gear button. Listening Stats lives here now, plus playback options and stats backup.
+struct SettingsView: View {
+    @Environment(Player.self) private var player
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("alwaysShuffle") private var alwaysShuffle = false
+    @AppStorage("crossfade") private var crossfade = 0.0
+    @AppStorage("haptics") private var haptics = true
+    @AppStorage("coverColor") private var coverColor = true
+    @State private var exporting = false
+    @State private var exportDoc: StatsDocument?
+    @State private var importing = false
+    @State private var pendingImport: ListenStats?
+    @State private var importFailed = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    NavigationLink { StatsView() } label: {
+                        Label("Listening Stats", systemImage: "chart.bar.fill")
+                    }
+                    Button {
+                        player.logListening()
+                        exportDoc = StatsDocument(data: player.stats.exported())
+                        exporting = true
+                    } label: { Label("Export Stats", systemImage: "square.and.arrow.up") }
+                    .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .json,
+                                  defaultFilename: "Pulse Listening Stats \(Date.now.formatted(.iso8601.year().month().day()))") { r in
+                        if case .success = r { Haptic.success() }
+                    }
+                    Button { importing = true } label: { Label("Import Stats", systemImage: "square.and.arrow.down") }
+                        .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { r in
+                            guard case .success(let url) = r else { return }
+                            let ok = url.startAccessingSecurityScopedResource()
+                            defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                            if let data = try? Data(contentsOf: url), let s = ListenStats.imported(from: data) {
+                                pendingImport = s
+                            } else {
+                                importFailed = true
+                            }
+                        }
+                } header: {
+                    Text("Listening")
+                } footer: {
+                    Text("Export saves your stats as a file (Files, iCloud Drive, AirDrop). Import brings them back, on this iPhone or a new one.")
+                }
+
+                Section {
+                    Toggle(isOn: $alwaysShuffle) { Label("Always Shuffle", systemImage: "shuffle") }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label("Crossfade", systemImage: "wave.3.right")
+                            Spacer()
+                            Text(crossfade < 1 ? "Off" : "\(Int(crossfade)) s").foregroundStyle(.secondary).monospacedDigit()
+                        }
+                        Slider(value: $crossfade, in: 0...12, step: 1)
+                    }
+                } header: {
+                    Text("Playback")
+                } footer: {
+                    Text("Always Shuffle: every song you tap plays in shuffle, and Pulse opens with shuffle on. Crossfade blends the end of each song into the next; Off plays songs gapless, back to back.")
+                }
+
+                Section {
+                    Toggle(isOn: $haptics) { Label("Haptics", systemImage: "iphone.radiowaves.left.and.right") }
+                    Toggle(isOn: $coverColor) { Label("Player Color from Cover", systemImage: "paintpalette") }
+                } header: {
+                    Text("Look and Feel")
+                } footer: {
+                    Text("Turn off Player Color from Cover for a plain gray player.")
+                }
+
+                Section {
+                    LabeledContent("Songs", value: "\(player.tracks.count)")
+                    LabeledContent("Favorites", value: "\(player.favorites.count)")
+                    LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0")
+                } header: {
+                    Text("About")
+                }
+            }
+            .tint(.pink)
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", systemImage: "checkmark") { dismiss() }
+                }
+            }
+            .confirmationDialog("Import Listening Stats?",
+                                isPresented: Binding(get: { pendingImport != nil }, set: { if !$0 { pendingImport = nil } }),
+                                titleVisibility: .visible, presenting: pendingImport) { s in
+                Button("Add to My Stats") { player.importStats(s, merge: true); Haptic.success() }
+                Button("Replace My Stats", role: .destructive) { player.importStats(s, merge: false); Haptic.success() }
+            } message: { s in
+                Text("This file has \(StatsView.time(s.seconds)) of listening and \(s.plays) plays.")
+            }
+            .alert("Can't Import", isPresented: $importFailed) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("That file isn't a Pulse listening stats export.")
+            }
+        }
+        .onAppear { player.logListening() }
+        .onChange(of: alwaysShuffle) { _, on in
+            Haptic.select()
+            if on, !player.shuffle { player.toggleShuffle() }
+        }
+        .onChange(of: haptics) { Haptic.select() }
+        .onChange(of: crossfade) { Haptic.select() }
+        .onChange(of: coverColor) { Haptic.select() }
+    }
+}
+
+/// The exported stats file.
+struct StatsDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+    init(data: Data) { self.data = data }
+    init(configuration: ReadConfiguration) throws { data = configuration.file.regularFileContents ?? Data() }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+}
+
+// MARK: - Song stats
+
+/// A song's ⋯ → Song Stats: how much you've listened to it, plus file details.
+struct SongStatsView: View {
+    @Environment(Player.self) private var player
+    @Environment(\.dismiss) private var dismiss
+    let track: Track
+    @State private var duration: Double?
+    @State private var size: Int?
+
+    var body: some View {
+        let s = player.stats
+        let key = track.url.lastPathComponent
+        let secs = s.songs[key] ?? 0
+        let plays = s.songPlays[key] ?? 0
+        let ranked = s.songs.sorted { $0.value > $1.value }
+        let rank = ranked.firstIndex { $0.key == key }.map { $0 + 1 }
+        NavigationStack {
+            List {
+                Section {
+                    VStack(spacing: 8) {
+                        ArtworkView(url: track.url, size: 150, radius: 12)
+                            .shadow(color: .black.opacity(0.3), radius: 12, y: 6)
+                        Text(track.title).font(.title3.bold()).multilineTextAlignment(.center)
+                        if !track.artist.isEmpty { Text(track.artist).foregroundStyle(.secondary) }
+                        if player.isFavorite(track) {
+                            Label("Favorite", systemImage: "star.fill").font(.caption.weight(.semibold)).foregroundStyle(.pink)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
+                }
+                Section("Listening") {
+                    LabeledContent("Plays", value: "\(plays)")
+                    LabeledContent("Time Listened", value: secs < 1 ? "None yet" : StatsView.time(secs))
+                    if let rank, secs >= 1 { LabeledContent("Rank", value: "#\(rank) of \(ranked.count) songs") }
+                    if s.seconds > 0, secs >= 1 {
+                        LabeledContent("Share of All Listening", value: (secs / s.seconds).formatted(.percent.precision(.fractionLength(0...1))))
+                    }
+                    if let d = duration, d > 0, secs >= 1 {
+                        LabeledContent("Full Listens", value: (secs / d).formatted(.number.precision(.fractionLength(1))) + "×")
+                    }
+                    LabeledContent("First Played", value: s.firstPlayed[key].map { $0.formatted(date: .abbreviated, time: .omitted) }
+                                   ?? (secs >= 1 ? "Before this update" : "Never"))
+                    if let last = s.lastPlayed[key] {
+                        LabeledContent("Last Played", value: last.formatted(.relative(presentation: .named)))
+                    }
+                }
+                Section("File") {
+                    if track.added != .distantPast {
+                        LabeledContent("Added", value: track.added.formatted(date: .abbreviated, time: .omitted))
+                    }
+                    if let d = duration { LabeledContent("Length", value: Duration.seconds(d).formatted(.time(pattern: .minuteSecond))) }
+                    LabeledContent("Format", value: track.url.pathExtension.uppercased())
+                    if let size { LabeledContent("Size", value: Int64(size).formatted(.byteCount(style: .file))) }
+                    LabeledContent("File Name", value: key)
+                }
+            }
+            .navigationTitle("Song Stats")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", systemImage: "checkmark") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        // Count the song that's playing right now too.
+        .onAppear { player.logListening() }
+        .task {
+            size = try? track.url.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            if let t = try? await AVURLAsset(url: track.url).load(.duration), t.seconds.isFinite { duration = t.seconds }
+        }
     }
 }

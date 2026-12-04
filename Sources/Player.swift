@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import CryptoKit
 import ImageIO
@@ -34,6 +35,9 @@ struct ListenStats: Codable {
     var songPlays: [String: Int] = [:]
     /// Seconds per calendar day ("2026-12-4"), for the week chart and the streak.
     var days: [String: Double] = [:]
+    /// When each song was first and last played (only known for listening after this was added).
+    var firstPlayed: [String: Date] = [:]
+    var lastPlayed: [String: Date] = [:]
 
     static func dayKey(_ d: Date) -> String {
         let c = Calendar.current.dateComponents([.year, .month, .day], from: d)
@@ -49,6 +53,36 @@ struct ListenStats: Codable {
     func save() {
         if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: "stats") }
     }
+
+    /// Adds another set of stats on top of this one (used by Import → Add).
+    mutating func merge(_ o: ListenStats) {
+        since = min(since, o.since)
+        seconds += o.seconds
+        plays += o.plays
+        artists.merge(o.artists, uniquingKeysWith: +)
+        songs.merge(o.songs, uniquingKeysWith: +)
+        songPlays.merge(o.songPlays, uniquingKeysWith: +)
+        days.merge(o.days, uniquingKeysWith: +)
+        firstPlayed.merge(o.firstPlayed, uniquingKeysWith: min)
+        lastPlayed.merge(o.lastPlayed, uniquingKeysWith: max)
+    }
+
+    /// Readable JSON file for Export.
+    func exported() -> Data {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return (try? e.encode(self)) ?? Data()
+    }
+
+    /// nil if the file isn't a stats export (any JSON object would decode to empty stats, so those are refused too).
+    static func imported(from data: Data) -> ListenStats? {
+        let iso = JSONDecoder()
+        iso.dateDecodingStrategy = .iso8601
+        guard let s = (try? iso.decode(ListenStats.self, from: data)) ?? (try? JSONDecoder().decode(ListenStats.self, from: data)),
+              s.seconds > 0 || s.plays > 0 || !s.days.isEmpty else { return nil }
+        return s
+    }
 }
 
 /// Reads every field as optional, so adding a field later can never fail the decode and wipe someone's lifetime stats.
@@ -63,6 +97,8 @@ extension ListenStats {
         songs = try c.decodeIfPresent([String: Double].self, forKey: .songs) ?? [:]
         songPlays = try c.decodeIfPresent([String: Int].self, forKey: .songPlays) ?? [:]
         days = try c.decodeIfPresent([String: Double].self, forKey: .days) ?? [:]
+        firstPlayed = (try? c.decodeIfPresent([String: Date].self, forKey: .firstPlayed)) ?? [:]
+        lastPlayed = (try? c.decodeIfPresent([String: Date].self, forKey: .lastPlayed)) ?? [:]
     }
 }
 
@@ -208,7 +244,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var art: UIImage?
     private(set) var background = Artwork.defaultBackground
     private(set) var favorites = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
-    private(set) var shuffle = UserDefaults.standard.bool(forKey: "shuffle")
+    private(set) var shuffle = UserDefaults.standard.bool(forKey: "shuffle") || UserDefaults.standard.bool(forKey: "alwaysShuffle")
+    /// The playing song's embedded lyrics (ID3 / iTunes tags), nil if it has none.
+    private(set) var lyrics: String?
     private(set) var repeatMode = RepeatMode(rawValue: UserDefaults.standard.string(forKey: "repeat") ?? "") ?? .off
     /// Songs added with Play Next / Add to Queue. They play before the rest of the list.
     private(set) var upNext: [Track] = []
@@ -216,16 +254,26 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var sleepAfterSong = false
     /// Set by any Delete button; the confirmation dialog reads it.
     var pendingDelete: Track?
+    /// Set by a song's ⋯ → Song Stats; the library shows the sheet.
+    var infoTrack: Track?
     private(set) var stats = ListenStats.load()
 
     /// The shuffled play order (only used while shuffle is on).
     private var shuffled: [Track] = []
+    /// The list playback runs through when shuffle is off: the songs as shown when you picked one
+    /// (favorites only, search, sort), or your own order after dragging in the queue. nil = whole library.
+    private var context: [Track]?
     /// Where we are in the list. Queued songs play without moving it.
     private var anchor: Track?
 
     @ObservationIgnored private var audio: AVAudioPlayer?
     @ObservationIgnored private var lockArt: MPMediaItemArtwork?
     @ObservationIgnored private var sleepTask: Task<Void, Never>?
+    /// Gapless: the next song, opened and buffered before this one ends, then started at the exact end.
+    @ObservationIgnored private var preload: (track: Track, player: AVAudioPlayer, armed: Bool)?
+    @ObservationIgnored private var gaplessTask: Task<Void, Never>?
+    /// Crossfade: the old song keeps fading out here after the new one has taken over.
+    @ObservationIgnored private var fadingOut: AVAudioPlayer?
     @ObservationIgnored private var reloading = false
     @ObservationIgnored private var reloadAgain = false
     @ObservationIgnored private var resumeAfterInterruption = false
@@ -233,7 +281,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var listenedThisSong: TimeInterval = 0
     @ObservationIgnored private var meterLow: Float = -30
     @ObservationIgnored private var meterHigh: Float = -10
-    @ObservationIgnored private var meterHistory: [Float] = [0, 0, 0, 0]
+    @ObservationIgnored private var meterHistory: [Float] = [0, 0, 0, 0, 0]
+    @ObservationIgnored private var spectrum = Spectrum()
     @ObservationIgnored private let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "aac", "wav", "aif", "aiff", "flac", "caf"]
 
@@ -244,7 +293,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         if let end = sleepEnd { return "Stops at \(end.formatted(date: .omitted, time: .shortened))" }
         return sleepAfterSong ? "Stops after this song" : nil
     }
-    private var order: [Track] { shuffle ? shuffled : tracks }
+    private var order: [Track] { shuffle ? shuffled : (context ?? tracks) }
 
     /// What plays after the queue (wraps around when repeating all). Capped so huge libraries stay fast.
     var upcoming: [Track] {
@@ -410,13 +459,21 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private func syncAfterLibraryChange() {
         let all = Set(tracks)
         upNext.removeAll { !all.contains($0) }
+        if let c = context {
+            let left = c.filter { all.contains($0) }
+            context = left.isEmpty ? nil : left
+        }
         if shuffle {
-            let kept = shuffled.filter { all.contains($0) }
+            let base = context ?? tracks
+            let baseSet = Set(base)
+            let kept = shuffled.filter { baseSet.contains($0) }
             let keptSet = Set(kept)
-            shuffled = kept + tracks.filter { !keptSet.contains($0) }.shuffled()
+            shuffled = kept + base.filter { !keptSet.contains($0) }.shuffled()
         }
         if let a = anchor, !all.contains(a) { anchor = nil }
         if let c = current, !all.contains(c) { stop() }
+        // A song lined up for gapless/crossfade may just have been deleted.
+        replan()
     }
 
     func isFavorite(_ t: Track) -> Bool { favorites.contains(t.url.lastPathComponent) }
@@ -431,11 +488,33 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     // MARK: Queue
 
-    func playNext(_ t: Track) { upNext.insert(t, at: 0) }
-    func addToQueue(_ t: Track) { upNext.append(t) }
-    func removeFromQueue(_ offsets: IndexSet) { upNext.remove(atOffsets: offsets) }
-    func moveQueue(_ from: IndexSet, _ to: Int) { upNext.move(fromOffsets: from, toOffset: to) }
-    func clearQueue() { upNext.removeAll() }
+    func playNext(_ t: Track) { upNext.insert(t, at: 0); replan() }
+    func addToQueue(_ t: Track) { upNext.append(t); replan() }
+    func removeFromQueue(_ offsets: IndexSet) { upNext.remove(atOffsets: offsets); replan() }
+    func moveQueue(_ from: IndexSet, _ to: Int) { upNext.move(fromOffsets: from, toOffset: to); replan() }
+    func clearQueue() { upNext.removeAll(); replan() }
+
+    /// Drag in the queue's Up Next list: changes the real play order (shuffled or not).
+    /// Matches `upcoming`: the songs after the current one, wrapping round when repeating all.
+    func moveUpcoming(_ from: IndexSet, _ to: Int) {
+        var o = order
+        guard !o.isEmpty else { return }
+        if let a = anchor, let i = o.firstIndex(of: a) {
+            var rest = Array(o[(i + 1)...])
+            if repeatMode == .all {
+                rest += o[..<i]
+                rest.move(fromOffsets: from, toOffset: to)
+                o = [a] + rest
+            } else {
+                rest.move(fromOffsets: from, toOffset: to)
+                o = Array(o[...i]) + rest
+            }
+        } else {
+            o.move(fromOffsets: from, toOffset: to)
+        }
+        if shuffle { shuffled = o } else { context = o }
+        replan()
+    }
 
     func playFromQueue(at i: Int) {
         guard upNext.indices.contains(i) else { return }
@@ -452,31 +531,58 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     // MARK: Playback
 
-    /// Plays a song the user picked. With shuffle on, a new shuffle order starts from it.
-    func play(_ t: Track) {
+    /// Plays a song the user picked from a list. The list (favorites only, search results, sort) is what plays after it.
+    /// With shuffle on (or Always Shuffle), a new shuffle order starts from it.
+    func play(_ t: Track, in list: [Track]? = nil) {
+        setContext(list)
         anchor = t
+        if UserDefaults.standard.bool(forKey: "alwaysShuffle"), !shuffle { setShuffle(true) }
         if shuffle { reshuffle(first: t) }
         start(t)
     }
 
+    /// The Play / Shuffle buttons at the top of the song list.
+    func playAll(_ list: [Track], shuffled on: Bool) {
+        guard !list.isEmpty else { return }
+        setContext(list)
+        setShuffle(on)
+        let first = on ? list.randomElement()! : list[0]
+        anchor = first
+        if on { reshuffle(first: first) }
+        start(first)
+    }
+
+    private func setContext(_ list: [Track]?) {
+        context = (list == nil || list == tracks || list?.isEmpty == true) ? nil : list
+    }
+
+    private func setShuffle(_ on: Bool) {
+        shuffle = on
+        UserDefaults.standard.set(on, forKey: "shuffle")
+    }
+
     /// False if the file won't open (corrupt, half-copied), so callers can skip to the next one.
+    /// `ready` is a gapless player that's already running the song.
     @discardableResult
-    private func start(_ t: Track, autoplay: Bool = true, at position: TimeInterval = 0) -> Bool {
-        guard let a = try? AVAudioPlayer(contentsOf: t.url) else {
+    private func start(_ t: Track, autoplay: Bool = true, at position: TimeInterval = 0, ready: AVAudioPlayer? = nil) -> Bool {
+        if ready == nil { discardPreload(); endFade() }
+        guard let a = ready ?? (try? AVAudioPlayer(contentsOf: t.url)) else {
             isPlaying = audio?.isPlaying ?? false
             updateNowPlaying()
             return false
         }
         logListening()
         listenedThisSong = 0
-        audio?.stop()
+        if audio !== a, audio !== fadingOut { audio?.stop() }
         a.delegate = self
         // No prepareToPlay(): it turns on the audio session, which would stop other apps' music
         // just from opening Pulse. play() prepares by itself.
-        if position > 0, position < a.duration { a.currentTime = position }
-        if autoplay {
-            try? AVAudioSession.sharedInstance().setActive(true)
-            a.play()
+        if ready == nil {
+            if position > 0, position < a.duration { a.currentTime = position }
+            if autoplay {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                a.play()
+            }
         }
         audio = a
         current = t
@@ -486,7 +592,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         UserDefaults.standard.set(t.url.lastPathComponent, forKey: "lastSong")
         UserDefaults.standard.set(position, forKey: "lastTime")
         lockArt = nil
+        lyrics = nil
         updateNowPlaying()
+        Task {
+            let l = await Self.lyrics(t.url)
+            guard current == t else { return }
+            lyrics = l
+        }
         Task {
             let (img, bg) = await Artwork.forPlayer(t.url)
             guard current == t else { return }
@@ -495,7 +607,114 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             lockArt = Artwork.nowPlaying(img ?? Artwork.placeholder)
             updateNowPlaying()
         }
+        planGapless()
         return true
+    }
+
+    // MARK: Gapless
+
+    /// What finished() will play next, or nil if playback stops there.
+    private func gaplessNext() -> Track? {
+        guard !sleepAfterSong, let a = audio else { return nil }
+        if let e = sleepEnd, e.timeIntervalSinceNow < a.duration - a.currentTime + 1 { return nil }
+        if repeatMode == .one { return current }
+        if let q = upNext.first { return q }
+        let o = order
+        guard !o.isEmpty else { return nil }
+        guard let an = anchor, let i = o.firstIndex(of: an) else { return o.first }
+        if i == o.count - 1 { return repeatMode == .all ? o[0] : nil }
+        return o[i + 1]
+    }
+
+    /// Settings → Crossfade, in seconds (0 = off, then gapless).
+    private var crossfade: TimeInterval { min(max(UserDefaults.standard.double(forKey: "crossfade"), 0), 12) }
+
+    /// Runs on every song start, resume and seek: opens the next song a few seconds before the end
+    /// (file open + buffering is the "short time" between songs). Without crossfade it's scheduled ~1 s before
+    /// the end to start on the exact sample the current one stops. With crossfade the two overlap and blend.
+    private func planGapless() {
+        gaplessTask?.cancel()
+        discardPreload()
+        guard let a = audio, a.isPlaying else { return }
+        let cfSetting = crossfade
+        gaplessTask = Task { [weak self] in
+            guard let self, await self.wait(untilLeft: max(6, cfSetting + 5), a) else { return }
+            guard let t = self.gaplessNext(), let p = try? AVAudioPlayer(contentsOf: t.url) else { return }
+            p.delegate = self
+            p.prepareToPlay()
+            self.preload = (t, p, false)
+            // Short songs never get more than half of themselves faded.
+            let cf = min(cfSetting, a.duration / 2, p.duration / 2)
+            if cf >= 0.5 {
+                guard await self.wait(untilLeft: cf, a), self.preload?.player === p, self.gaplessNext() == t else { return }
+                self.preload = nil
+                self.blend(from: a, to: p, track: t, over: cf)
+            } else {
+                guard await self.wait(untilLeft: 1, a), self.preload?.player === p, self.gaplessNext() == t else { return }
+                p.play(atTime: a.deviceCurrentTime + max(0, a.duration - a.currentTime))
+                self.preload?.armed = true
+            }
+        }
+    }
+
+    /// New song fades in while the old one fades out; the player shows the new song straight away.
+    private func blend(from old: AVAudioPlayer, to p: AVAudioPlayer, track t: Track, over cf: TimeInterval) {
+        endFade()
+        let target = old.volume
+        p.volume = 0
+        p.play()
+        p.setVolume(target, fadeDuration: cf)
+        old.setVolume(0, fadeDuration: cf)
+        fadingOut = old
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(cf + 0.3))
+            guard let self, self.fadingOut === old else { return }
+            self.endFade()
+        }
+        adopt(t, p)
+    }
+
+    private func endFade() {
+        fadingOut?.stop()
+        fadingOut = nil
+    }
+
+    /// Takes over a next song that's already playing, moving the queue/list along like next() would.
+    private func adopt(_ t: Track, _ p: AVAudioPlayer) {
+        if repeatMode != .one {
+            if !upNext.isEmpty { upNext.removeFirst() } else { anchor = t }
+        }
+        start(t, ready: p)
+    }
+
+    private func wait(untilLeft s: TimeInterval, _ a: AVAudioPlayer) async -> Bool {
+        while !Task.isCancelled {
+            guard audio === a, a.isPlaying else { return false }
+            let left = a.duration - a.currentTime - s
+            if left <= 0 { return true }
+            try? await Task.sleep(for: .seconds(min(left, 30)))
+        }
+        return false
+    }
+
+    private func discardPreload() {
+        preload?.player.stop()
+        preload = nil
+    }
+
+    /// Queue or order changed: if the next song was already lined up, line up the right one.
+    private func replan() { if preload != nil { planGapless() } }
+
+    nonisolated static func lyrics(_ url: URL) async -> String? {
+        guard let items = try? await AVURLAsset(url: url).load(.metadata) else { return nil }
+        for i in items where i.identifier == .iTunesMetadataLyrics || i.identifier == .id3MetadataUnsynchronizedLyric {
+            if let v = try? await i.load(.stringValue) {
+                let s = v.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty { return s }
+            }
+        }
+        return nil
     }
 
     func resume(_ on: Bool) {
@@ -505,9 +724,15 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         if on {
             try? AVAudioSession.sharedInstance().setActive(true)
+            // A pause in the middle of a crossfade leaves the volume part-way: back to full.
+            if sleepEnd == nil { a.volume = 1 }
             a.play()
+            planGapless()
         } else {
             a.pause()
+            gaplessTask?.cancel()
+            discardPreload()
+            endFade()
             // A real pause (lock screen, headphones unplugged during a call) cancels auto-resume after the call.
             resumeAfterInterruption = false
             saveState()
@@ -529,6 +754,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 stats.artists[t.artist.isEmpty ? "Unknown Artist" : t.artist, default: 0] += d
                 stats.songs[song, default: 0] += d
                 stats.days[ListenStats.dayKey(since), default: 0] += d
+                if stats.firstPlayed[song] == nil { stats.firstPlayed[song] = since }
+                stats.lastPlayed[song] = now
                 // A "play" = 30 seconds of the same song, like streaming services count it.
                 if listenedThisSong < 30, listenedThisSong + d >= 30 {
                     stats.plays += 1
@@ -541,6 +768,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         playingSince = (audio?.isPlaying ?? false) ? now : nil
     }
 
+    func importStats(_ s: ListenStats, merge: Bool) {
+        logListening()
+        if merge { stats.merge(s) } else { stats = s }
+        stats.save()
+    }
+
     func resetStats() {
         stats = ListenStats()
         stats.save()
@@ -548,25 +781,25 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         playingSince = (audio?.isPlaying ?? false) ? .now : nil
     }
 
-    /// 0...1 levels for the playing badge's 4 bars.
-    /// The range adapts to the song (its recent loudest and quietest moments), so loud songs
-    /// still bounce instead of sitting at the top, and quiet songs still move.
+    /// 0...1 levels for the playing badge's 5 bars, left to right from bass to treble, like Apple Music.
+    /// A small window of the song right at the play position is read and split into frequency bands,
+    /// so a kick drum lifts the left bar and hi-hats the right one. Falls back to loudness if the file can't be read.
     func meter() -> [Float] {
-        guard let a = audio, a.isPlaying else { return [0, 0, 0, 0] }
-        // Metering costs a little on every audio buffer: only switch it on once the bars are actually shown.
+        guard let a = audio, a.isPlaying, let t = current else { return [0, 0, 0, 0, 0] }
+        if let bands = spectrum.levels(url: t.url, at: a.currentTime) { return bands.map { 0.1 + 0.9 * $0 } }
+        // Metering costs a little on every audio buffer: only switch it on when it's needed.
         if !a.isMeteringEnabled { a.isMeteringEnabled = true }
         a.updateMeters()
         var db: Float = 0
         for c in 0..<a.numberOfChannels { db += a.averagePower(forChannel: c) }
         db = max(-50, db / Float(max(1, a.numberOfChannels))) // silence is -160: don't let it wreck the range
-        meterHigh = max(db, meterHigh - 0.15) // slowly forgets loud moments (~2 dB a second)
-        meterLow = min(db, meterLow + 0.3)    // and quiet ones a bit faster
+        meterHigh = max(db, meterHigh - 0.15)
+        meterLow = min(db, meterLow + 0.3)
         if meterHigh - meterLow < 6 { meterLow = meterHigh - 6 }
         let v = max(0, min(1, (db - meterLow) / (meterHigh - meterLow)))
         meterHistory.insert(v, at: 0)
         meterHistory.removeLast()
-        // Each bar shows a slightly different moment, so they ripple instead of moving in lockstep.
-        return [meterHistory[2], meterHistory[0], meterHistory[1], meterHistory[3]].map { 0.12 + 0.88 * $0 }
+        return [meterHistory[2], meterHistory[0], meterHistory[3], meterHistory[1], meterHistory[4]].map { 0.1 + 0.9 * $0 }
     }
 
     func toggle() { resume(!(audio?.isPlaying ?? false)) }
@@ -577,8 +810,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         step(1)
     }
 
-    func prev() {
-        if time > 3 { seek(0); return }
+    /// `restart: false` always goes to the previous song (mini player swipe), like Apple Music.
+    func prev(restart: Bool = true) {
+        if restart, time > 3 { seek(0); return }
         // Coming back from a queued song returns to the song the list was on.
         if let a = anchor, current != a { start(a); return }
         step(-1)
@@ -590,21 +824,26 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     func seek(_ t: TimeInterval) {
         audio?.currentTime = t
         seekCount &+= 1
+        planGapless()
         updateNowPlaying()
     }
 
     func toggleShuffle() {
-        shuffle.toggle()
-        UserDefaults.standard.set(shuffle, forKey: "shuffle")
+        setShuffle(!shuffle)
         if shuffle { reshuffle(first: anchor ?? current) }
+        replan()
     }
 
     func cycleRepeat() {
         repeatMode = switch repeatMode { case .off: .all; case .all: .one; case .one: .off }
         UserDefaults.standard.set(repeatMode.rawValue, forKey: "repeat")
+        replan()
     }
 
     func stop() {
+        gaplessTask?.cancel()
+        discardPreload()
+        endFade()
         logListening()
         playingSince = nil
         audio?.stop()
@@ -612,13 +851,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         current = nil
         isPlaying = false
         art = nil
+        lyrics = nil
         background = Artwork.defaultBackground
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         saveState()
     }
 
     private func reshuffle(first: Track?) {
-        var s = tracks.shuffled()
+        var s = (context ?? tracks).shuffled()
         if let f = first, let i = s.firstIndex(of: f) { s.swapAt(0, i) }
         shuffled = s
     }
@@ -638,6 +878,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private func finished() {
         guard let t = current else { return }
         logListening()
+        // The next song is already playing from the exact end: just take it over.
+        let pre = preload
+        preload = nil
+        if let pre, pre.armed, !sleepAfterSong, pre.track == gaplessNext() {
+            adopt(pre.track, pre.player)
+            return
+        }
+        pre?.player.stop()
         if sleepAfterSong {
             sleepAfterSong = false
             isPlaying = false
@@ -679,6 +927,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         sleepAfterSong = false
         sleepEnd = nil
         audio?.volume = 1
+        defer { replan() }
         guard let m = minutes else { return }
         let total = Double(m * 60)
         let end = Date.now.addingTimeInterval(total)
@@ -700,6 +949,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     func sleepAtEndOfSong() {
         setSleepTimer(minutes: nil)
         sleepAfterSong = true
+        replan()
     }
 
     // MARK: Remember the last song between launches
@@ -763,6 +1013,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 if began {
                     self.resumeAfterInterruption = self.isPlaying
                     self.isPlaying = false
+                    self.gaplessTask?.cancel()
+                    self.discardPreload()
+                    self.endFade()
                     self.logListening()
                     self.updateNowPlaying()
                 } else if shouldResume, self.resumeAfterInterruption {
@@ -777,5 +1030,81 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
             Task { @MainActor in self?.resume(false) }
         }
+    }
+}
+
+/// Splits a short slice of the song into 5 frequency bands (bass → treble) with an FFT.
+/// Reads its own copy of the file at the play position, so playback itself is untouched.
+/// Only runs while the playing bars are on screen (~12 times a second, well under a millisecond each).
+@MainActor final class Spectrum {
+    private static let n = 1024
+    private static let log2n = vDSP_Length(10)
+    /// Band edges in Hz: bass, low-mid, mid, high-mid, treble.
+    private static let edges: [Double] = [30, 150, 400, 1200, 4000, 12000]
+    private var url: URL?
+    private var file: AVAudioFile?
+    private var buffer: AVAudioPCMBuffer?
+    private var failed = false
+    private let setup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2))
+    private var window = [Float](repeating: 0, count: 1024)
+    private var low = [Float](repeating: -60, count: 5)
+    private var high = [Float](repeating: -20, count: 5)
+    private var shown = [Float](repeating: 0, count: 5)
+
+    init() { vDSP_hann_window(&window, vDSP_Length(Self.n), Int32(vDSP_HANN_NORM)) }
+
+    func levels(url u: URL, at time: TimeInterval) -> [Float]? {
+        if u != url {
+            url = u
+            file = try? AVAudioFile(forReading: u)
+            buffer = file.flatMap { AVAudioPCMBuffer(pcmFormat: $0.processingFormat, frameCapacity: AVAudioFrameCount(Self.n)) }
+            failed = file == nil || buffer == nil
+            low = Array(repeating: -60, count: 5)
+            high = Array(repeating: -20, count: 5)
+        }
+        guard !failed, let file, let buffer, let setup, file.length > Int64(Self.n) else { return nil }
+        let rate = file.processingFormat.sampleRate
+        file.framePosition = max(0, min(AVAudioFramePosition(time * rate), file.length - AVAudioFramePosition(Self.n)))
+        guard (try? file.read(into: buffer, frameCount: AVAudioFrameCount(Self.n))) != nil,
+              let ch = buffer.floatChannelData, Int(buffer.frameLength) == Self.n else { return nil }
+
+        // Mono mix, then the window that keeps the bands clean.
+        var mono = [Float](repeating: 0, count: Self.n)
+        let chans = Int(buffer.format.channelCount)
+        mono.withUnsafeMutableBufferPointer { m in
+            let p = m.baseAddress!, len = vDSP_Length(Self.n)
+            for c in 0..<chans { vDSP_vadd(p, 1, ch[c], 1, p, 1, len) }
+            vDSP_vmul(p, 1, window, 1, p, 1, len)
+        }
+
+        var re = [Float](repeating: 0, count: Self.n / 2), im = re, mags = re
+        re.withUnsafeMutableBufferPointer { rp in
+            im.withUnsafeMutableBufferPointer { ip in
+                var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                mono.withUnsafeBytes { raw in
+                    vDSP_ctoz(raw.bindMemory(to: DSPComplex.self).baseAddress!, 2, &split, 1, vDSP_Length(Self.n / 2))
+                }
+                vDSP_fft_zrip(setup, &split, 1, Self.log2n, FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, &mags, 1, vDSP_Length(Self.n / 2))
+            }
+        }
+
+        let binHz = rate / Double(Self.n)
+        var out = [Float](repeating: 0, count: 5)
+        for b in 0..<5 {
+            let lo = max(1, Int(Self.edges[b] / binHz)), hi = min(Self.n / 2 - 1, max(lo + 1, Int(Self.edges[b + 1] / binHz)))
+            var sum: Float = 0
+            vDSP_sve(Array(mags[lo..<hi]), 1, &sum, vDSP_Length(hi - lo))
+            let db = max(-90, 10 * log10(sum / Float(hi - lo) + 1e-12))
+            // Each band keeps its own range from the song's recent loud and quiet moments, so every bar moves.
+            high[b] = max(db, high[b] - 0.12)
+            low[b] = min(db, low[b] + 0.25)
+            if high[b] - low[b] < 10 { low[b] = high[b] - 10 }
+            let v = max(0, min(1, (db - low[b]) / (high[b] - low[b])))
+            // Snaps up on a hit, falls back a little slower: reads as rhythm instead of flicker.
+            shown[b] = v > shown[b] ? v : shown[b] * 0.6 + v * 0.4
+            out[b] = shown[b]
+        }
+        return out
     }
 }
