@@ -485,6 +485,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 if fromInbox { try? fm.removeItem(at: u) }
                 continue
             }
+            // AirDrop that launched the app: launch already moved it from Documents/Inbox into the library.
+            guard fm.fileExists(atPath: src.path) else {
+                if !fm.fileExists(atPath: dir.appendingPathComponent(u.lastPathComponent, isDirectory: false).path) {
+                    skipped.append(u.lastPathComponent)
+                }
+                continue
+            }
             let base = u.deletingPathExtension().lastPathComponent, ext = u.pathExtension
             var dest = dir.appendingPathComponent(u.lastPathComponent, isDirectory: false)
             var n = 1, dup = false
@@ -515,6 +522,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         let wasCurrent = current == t, wasPlaying = isPlaying
         try? FileManager.default.removeItem(at: t.url)
         Artwork.forget([t.url])
+        // The list position moves to the song before it while the order still has it, so playing on goes to the song
+        // after the deleted one (the whole library's order is the library itself: removing it first lost the spot).
+        if anchor == t {
+            let o = order
+            if let i = o.firstIndex(of: t) { anchor = i > 0 ? o[i - 1] : nil }
+        }
         tracks.removeAll { $0 == t }
         if favorites.remove(t.url.lastPathComponent) != nil { saveFavorites() }
         // Its own plays and times go too, so a later song with the same file name starts from zero.
@@ -772,8 +785,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 self.blend(from: a, to: p, track: t, over: max(0.3, min(cf, a.duration - a.currentTime)))
             } else {
                 guard await self.wait(untilLeft: 1, a), self.preload?.player === p, self.gaplessNext() == t else { return }
-                p.play(atTime: a.deviceCurrentTime + max(0, a.duration - a.currentTime))
-                self.preload?.armed = true
+                // If it couldn't be scheduled, drop it: the song end then starts the next one normally instead of
+                // taking over a player that never started (silence).
+                if p.play(atTime: a.deviceCurrentTime + max(0, a.duration - a.currentTime)) {
+                    self.preload?.armed = true
+                } else {
+                    self.discardPreload()
+                }
             }
         }
     }
@@ -826,8 +844,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         preload = nil
     }
 
-    /// Queue or order changed: if the next song was already lined up, line up the right one.
-    private func replan() { if preload != nil { planGapless() } }
+    /// Queue, order, repeat or sleep timer changed: line up the right next song. Always, also when nothing was
+    /// lined up (last song, then Play Next): otherwise that song started with a gap instead of gapless/crossfade.
+    private func replan() { planGapless() }
 
     /// Settings changed (crossfade length): plan the end of this song again with the new value.
     func refreshPlan() { planGapless() }
@@ -1252,15 +1271,18 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 guard let self else { return }
                 if began {
                     self.resumeAfterInterruption = self.isPlaying
+                    // iOS has usually paused it already; making sure means the call's time never counts as listening.
+                    self.audio?.pause()
                     self.isPlaying = false
                     self.gaplessTask?.cancel()
                     self.discardPreload()
                     self.endFade()
                     self.logListening()
                     self.updateNowPlaying()
-                } else if shouldResume, self.resumeAfterInterruption {
+                } else {
+                    let again = shouldResume && self.resumeAfterInterruption
                     self.resumeAfterInterruption = false
-                    self.resume(true)
+                    if again { self.resume(true) }
                 }
             }
         }

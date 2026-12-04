@@ -900,8 +900,8 @@ struct RouteButton: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.6))
                         .lineLimit(1)
-                        .fixedSize()
-                        .frame(maxWidth: 130)
+                        // A long name ("…'s AirPods Pro") gets "…" instead of running over the buttons next to it.
+                        .frame(width: 130)
                         .offset(y: 16)
                         .allowsHitTesting(false)
                 }
@@ -937,6 +937,8 @@ struct QueueList: View {
     @State private var autoScroll: Task<Void, Never>?
     /// Goes false even when the drag is cancelled (player closed, a call), which onEnded doesn't report.
     @GestureState private var holding = false
+    /// The song changed mid-drag and the drag was dropped: ignore that finger until it lifts.
+    @State private var dragCancelled = false
     static let rowHeight: CGFloat = 56
 
     var body: some View {
@@ -984,9 +986,13 @@ struct QueueList: View {
         .coordinateSpace(.named("queue"))
         .buttonStyle(RowPressStyle())
         .tint(.white)
-        .onChange(of: holding) { _, now in if !now { drop() } }
+        .onChange(of: holding) { _, now in if !now { dragCancelled = false; drop() } }
         // The song changed under your finger: the list moved on, so let go.
-        .onChange(of: player.current) { autoScroll?.cancel(); drag = nil }
+        .onChange(of: player.current) {
+            autoScroll?.cancel()
+            if drag != nil, holding { dragCancelled = true }
+            drag = nil
+        }
         .onDisappear { autoScroll?.cancel() }
     }
 
@@ -1054,6 +1060,8 @@ struct QueueList: View {
             .updating($holding) { _, s, _ in s = true }
             .onChanged { v in
                 if drag == nil {
+                    // Don't start a new drag (with the old finger's whole movement) on whatever row is here now.
+                    guard !dragCancelled else { return }
                     drag = QueueDrag(part: part, from: i, track: t, startY: geo.y)
                     target = i
                     Haptic.tap()
@@ -1119,7 +1127,8 @@ struct QueueList: View {
         let list = part == .next ? player.upNext : player.upcoming
         // The queue moved on since this row was drawn: never move a different song.
         guard list.indices.contains(from), list[from] == t else { return }
-        let dest = to > from ? to + 1 : to
+        // The list can get shorter during the drop animation: never move past its end.
+        let dest = min(to > from ? to + 1 : to, list.count)
         if part == .next { player.moveQueue(IndexSet(integer: from), dest) } else { player.moveUpcoming(IndexSet(integer: from), dest) }
     }
 }
