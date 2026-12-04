@@ -7,6 +7,14 @@ on:
 jobs:
   build:
     runs-on: xcode-27
+    # A hung build can't burn hours, and a newer push cancels the older build of the same branch.
+    timeout-minutes: 30
+    concurrency:
+      group: build-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v5
       - name: Generate Xcode project
@@ -18,7 +26,7 @@ jobs:
           xcodebuild -version
           xcodebuild -project MusicPlayer.xcodeproj -scheme MusicPlayer \
             -configuration Release -sdk iphoneos -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" COMPILER_INDEX_STORE_ENABLE=NO \
             build > build.log 2>&1 || { grep -E "error:" build.log | sort -u | head -20 | sed 's/^/::error::/'; tail -n 40 build.log; exit 1; }
           test -f build/Build/Products/Release-iphoneos/MusicPlayer.app/MusicPlayer
       - name: Package IPA

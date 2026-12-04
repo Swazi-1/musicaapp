@@ -25,6 +25,7 @@ struct RootView: View {
         let playing = player.current != nil
         NavigationStack {
             LibraryView()
+                .environment(\.fullPlayerOpen, showNow)
                 // A real bar (not an overlay), like Apple Music: songs blur out behind it under a thin line.
                 .safeAreaBar(edge: .bottom, spacing: 0) {
                     if playing {
@@ -62,7 +63,11 @@ struct RootView: View {
     fileprivate static var touchClosesMenu = false
 
     /// True if the current tap is the one that closed a menu (so it should do nothing).
-    static func swallowTap() -> Bool { touchClosesMenu }
+    static func swallowTap() -> Bool {
+        // One tap only: a VoiceOver or keyboard press afterwards (no new touch) must still work.
+        defer { touchClosesMenu = false }
+        return touchClosesMenu
+    }
 
     /// Menus (⋯, long press, toolbar) show inside a "ContextMenu" container view near the top of the window.
     fileprivate static func menuOnScreen(in w: UIWindow) -> Bool {
@@ -124,23 +129,16 @@ struct LibraryView: View {
     @State private var showStats = false
     @State private var query = ""
 
+    @State private var sortCache = SortCache()
+
     private var songs: [Track] {
-        var list = favoritesOnly ? player.tracks.filter { player.isFavorite($0) } : player.tracks
+        // Sorted once per library/sort change; filtering afterwards keeps the order, so typing in search stays fast.
+        var list = sortCache.sorted(player.tracks, by: sort)
+        if favoritesOnly { list = list.filter { player.isFavorite($0) } }
         let q = query.trimmingCharacters(in: .whitespaces)
         if !q.isEmpty {
             // localizedStandardContains ignores case and accents, like the system search.
             list = list.filter { $0.title.localizedStandardContains(q) || $0.artist.localizedStandardContains(q) }
-        }
-        switch sort {
-        case .title:
-            break // the library is already sorted by title
-        case .artist:
-            list.sort {
-                let c = $0.artist.localizedStandardCompare($1.artist)
-                return c == .orderedSame ? $0.title.localizedStandardCompare($1.title) == .orderedAscending : c == .orderedAscending
-            }
-        case .recent:
-            list.sort { $0.added > $1.added }
         }
         return list
     }
@@ -180,7 +178,7 @@ struct LibraryView: View {
                     Button("Add Songs", systemImage: "plus") { importing = true }
                 }
             }
-            .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { r in
+            .fileImporter(isPresented: $importing, allowedContentTypes: Player.exts.compactMap { UTType(filenameExtension: $0) }, allowsMultipleSelection: true) { r in
                 if case .success(let urls) = r { Task { await player.importFiles(urls) } }
             }
             .sheet(isPresented: $showStats) { StatsView() }
@@ -267,6 +265,10 @@ struct StatsView: View {
             week.append(DayBar(id: Calendar.current.startOfDay(for: d), minutes: (s.days[ListenStats.dayKey(d)] ?? 0) / 60))
         }
         let weekSeconds: Double = week.reduce(0) { $0 + $1.minutes } * 60
+        // Average over the days actually tracked this week (stats younger than 7 days, or just reset).
+        let cal = Calendar.current
+        let tracked = (cal.dateComponents([.day], from: cal.startOfDay(for: s.since), to: cal.startOfDay(for: .now)).day ?? 6) + 1
+        let avgDays = Double(min(7, max(1, tracked)))
         // Best-loved song of an artist, for their picture.
         func cover(_ artist: String) -> URL? {
             player.tracks.filter { ($0.artist.isEmpty ? "Unknown Artist" : $0.artist) == artist }
@@ -289,7 +291,7 @@ struct StatsView: View {
                 }
                 .padding(.vertical, 6)
             } footer: {
-                Text("Daily average this week: \(Self.time(weekSeconds / 7))")
+                Text("Daily average this week: \(Self.time(weekSeconds / avgDays))")
             }
 
             if let top = artists.first {
@@ -386,6 +388,31 @@ struct StatsView: View {
 }
 
 enum EmptyKind { case library, favorites, search }
+
+/// Remembers the last sort so it isn't redone on every redraw (each key typed in search, each sheet opening).
+final class SortCache {
+    private var source: [Track] = []
+    private var mode: SortMode?
+    private var result: [Track] = []
+
+    func sorted(_ tracks: [Track], by m: SortMode) -> [Track] {
+        if m == mode, tracks == source { return result } // same array storage: instant check
+        source = tracks
+        mode = m
+        switch m {
+        case .title:
+            result = tracks // the library is already sorted by title
+        case .artist:
+            result = tracks.sorted {
+                let c = $0.artist.localizedStandardCompare($1.artist)
+                return c == .orderedSame ? $0.title.localizedStandardCompare($1.title) == .orderedAscending : c == .orderedAscending
+            }
+        case .recent:
+            result = tracks.sorted { $0.added > $1.added }
+        }
+        return result
+    }
+}
 
 struct SongList: View {
     @Environment(Player.self) private var player
@@ -526,6 +553,7 @@ struct TrackRow: View {
                 .contentShape(.rect)
             }
             .buttonStyle(RowPressStyle())
+            .accessibilityValue(Text(player.current == track ? "Now Playing" : ""))
             Menu {
                 TrackActions(track: track)
             } label: {
@@ -540,14 +568,20 @@ struct TrackRow: View {
     }
 }
 
+extension EnvironmentValues {
+    /// True while the full player covers the list, so list animations can rest.
+    @Entry var fullPlayerOpen = false
+}
+
 struct PlayingBadge: View {
     @Environment(Player.self) private var player
+    @Environment(\.fullPlayerOpen) private var covered
 
     var body: some View {
         ZStack {
             Color.black.opacity(0.45)
-            // Bars follow the song's actual loudness, ~12 times a second, only while playing.
-            TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !player.isPlaying)) { _ in
+            // Bars follow the song's actual loudness, ~12 times a second, only while playing and visible.
+            TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !player.isPlaying || covered)) { _ in
                 let lv = player.meter()
                 HStack(spacing: 2.5) {
                     ForEach(0..<4, id: \.self) { i in
@@ -580,7 +614,10 @@ struct ArtworkView: View {
         let px = size * scale
         // Cached art draws on the very first frame (no flash when rows redraw or get reused).
         // .some(nil) = song has no art, nil = still loading.
-        let art: UIImage?? = url.flatMap { Artwork.cached($0, px: px) } ?? (url != nil && loadedURL == url ? .some(img) : nil)
+        // No URL at all (e.g. an artist whose songs were all deleted) = placeholder, not an endless gray tile.
+        let art: UIImage?? = url.map { (u: URL) -> UIImage?? in
+            Artwork.cached(u, px: px) ?? (loadedURL == u ? .some(img) : nil)
+        } ?? .some(nil)
         ZStack {
             switch art {
             case .some(.some(let i)): Image(uiImage: i).resizable().scaledToFill()
@@ -627,10 +664,12 @@ struct MiniPlayer: View {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
-            Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") { player.toggle() }
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: 38, height: 44)
-            Button("Next", systemImage: "forward.fill") { player.next() }
+            Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") {
+                if !MenuGuard.swallowTap() { player.toggle() }
+            }
+            .contentTransition(.symbolEffect(.replace))
+            .frame(width: 38, height: 44)
+            Button("Next", systemImage: "forward.fill") { if !MenuGuard.swallowTap() { player.next() } }
                 .frame(width: 38, height: 44)
         }
         .labelStyle(.iconOnly)
@@ -768,10 +807,14 @@ struct NowPlayingView: View {
     private var bottomRow: some View {
         HStack(spacing: 0) {
             ToggleIcon(systemImage: "shuffle", on: player.shuffle) { player.toggleShuffle() }
+                .accessibilityLabel("Shuffle")
                 .frame(maxWidth: .infinity)
             ToggleIcon(systemImage: "list.bullet", on: false) { showQueue = true }
+                .accessibilityLabel("Queue")
                 .frame(maxWidth: .infinity)
             ToggleIcon(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) { player.cycleRepeat() }
+                .accessibilityLabel("Repeat")
+                .accessibilityValue(player.repeatMode == .one ? "One" : player.repeatMode == .all ? "All" : "Off")
                 .frame(maxWidth: .infinity)
         }
     }
@@ -848,10 +891,13 @@ struct QueueRow: View {
 struct SliderBar: View {
     let value: Double
     var relative = false
+    var label = ""
     let onChange: (Double) -> Void
     var onEnd: (Double) -> Void = { _ in }
     @State private var start: Double?
     @State private var live: Double?
+    /// Goes false even when the drag is cancelled (sheet swipe, a call), which onEnded doesn't report.
+    @GestureState private var touching = false
 
     var body: some View {
         GeometryReader { g in
@@ -865,6 +911,7 @@ struct SliderBar: View {
             .frame(maxHeight: .infinity)
             .contentShape(.rect)
             .gesture(DragGesture(minimumDistance: 0)
+                .updating($touching) { _, s, _ in s = true }
                 .onChanged { v in
                     let s = start ?? (relative ? value : v.startLocation.x / w)
                     start = s
@@ -872,14 +919,27 @@ struct SliderBar: View {
                     live = n
                     onChange(n)
                 }
-                .onEnded { _ in
-                    if let live { onEnd(live) }
-                    start = nil
-                    live = nil
-                })
+                .onEnded { _ in finish() })
         }
         .frame(height: 28)
+        .onChange(of: touching) { _, now in if !now { finish() } }
         .animation(.spring(duration: 0.25), value: live == nil)
+        // VoiceOver: swipe up/down to move it 5%.
+        .accessibilityElement()
+        .accessibilityLabel(label)
+        .accessibilityValue(Text(value, format: .percent.precision(.fractionLength(0))))
+        .accessibilityAdjustableAction { dir in
+            let n = min(max(value + (dir == .increment ? 0.05 : -0.05), 0), 1)
+            onChange(n)
+            onEnd(n)
+        }
+    }
+
+    /// Safe to run twice (onEnded and the cancel check), so onEnd fires once.
+    private func finish() {
+        if let live { onEnd(live) }
+        start = nil
+        live = nil
     }
 }
 
@@ -889,11 +949,13 @@ struct ScrubBar: View {
     @State private var scrub: Double?
 
     var body: some View {
+        // Redraw after a seek even while paused (the timeline is stopped then).
+        let _ = player.seekCount
         TimelineView(.animation(minimumInterval: 0.5, paused: !player.isPlaying || scrub != nil)) { _ in
             let dur = max(player.duration, 0.01)
             let frac = min(max(scrub ?? player.time / dur, 0), 1)
             VStack(spacing: 4) {
-                SliderBar(value: frac, onChange: { scrub = $0 }, onEnd: { player.seek($0 * dur); scrub = nil })
+                SliderBar(value: frac, label: "Position", onChange: { scrub = $0 }, onEnd: { player.seek($0 * dur); scrub = nil })
                 HStack {
                     Text(fmt(frac * dur))
                     Spacer()
@@ -920,7 +982,7 @@ struct VolumeBar: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "speaker.fill")
-            SliderBar(value: volume ?? Double(AVAudioSession.sharedInstance().outputVolume), relative: true) { v in
+            SliderBar(value: volume ?? Double(AVAudioSession.sharedInstance().outputVolume), relative: true, label: "Volume") { v in
                 volume = v
                 host.set(Float(v))
             }
@@ -935,7 +997,10 @@ struct VolumeBar: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
-        .onReceive(AVAudioSession.sharedInstance().publisher(for: \.outputVolume)) { volume = Double($0) }
+        // Volume changes may arrive on a background thread: hop to main explicitly (a main-only closure would trap).
+        .onReceive(AVAudioSession.sharedInstance().publisher(for: \.outputVolume)) { @Sendable v in
+            Task { @MainActor in volume = Double(v) }
+        }
     }
 }
 
@@ -981,6 +1046,7 @@ struct ToggleIcon: View {
     var body: some View {
         Button(action: action) { IconCircle(systemImage: systemImage, on: on) }
             .buttonStyle(ScaleStyle())
+            .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 
