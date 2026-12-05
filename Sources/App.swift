@@ -111,10 +111,15 @@ struct RootView: View {
 
     /// Menus (⋯, long press, toolbar) show inside a "ContextMenu" container view near the top of the window.
     fileprivate static func menuOnScreen(in w: UIWindow) -> Bool {
-        func isMenu(_ v: UIView) -> Bool { NSStringFromClass(type(of: v)).contains("ContextMenu") }
-        for a in w.subviews {
+        // The toolbar ⋯ menu leaves its container behind (hidden or see-through) after it closes,
+        // so only a container that's actually showing something counts.
+        func shown(_ v: UIView) -> Bool { !v.isHidden && v.alpha > 0.01 && v.layer.opacity > 0.01 }
+        func isMenu(_ v: UIView) -> Bool {
+            NSStringFromClass(type(of: v)).contains("ContextMenu") && shown(v) && v.subviews.contains(where: shown)
+        }
+        for a in w.subviews where shown(a) {
             if isMenu(a) { return true }
-            for b in a.subviews {
+            for b in a.subviews where shown(b) {
                 if isMenu(b) { return true }
                 for c in b.subviews where isMenu(c) { return true }
             }
