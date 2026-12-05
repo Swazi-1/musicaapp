@@ -240,7 +240,7 @@ struct LyricsView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(l.lines) { line in row(line, proxy) }
+                    ForEach(l.lines) { line in row(line, line.id + 1 < l.lines.count ? l.lines[line.id + 1].time : .infinity, proxy) }
                     credit(l)
                 }
                 .padding(.horizontal, 28)
@@ -270,14 +270,12 @@ struct LyricsView: View {
         }
     }
 
-    private func row(_ line: LyricLine, _ proxy: ScrollViewProxy) -> some View {
+    private func row(_ line: LyricLine, _ end: TimeInterval, _ proxy: ScrollViewProxy) -> some View {
         let on = line.id == active || line.id == held
         let away = CGFloat(min(abs(line.id - active), 3))
         return Group {
             if line.text.isEmpty {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: size * 0.9, weight: .bold))
-                    .symbolEffect(.variableColor.iterative, isActive: on && player.isPlaying)
+                PauseDots(start: line.time, end: end, size: size, on: on)
                     .accessibilityHidden(true)
             } else {
                 Text(line.text).font(.system(size: size, weight: .bold))
@@ -353,6 +351,37 @@ struct LyricsView: View {
         withAnimation(.spring(duration: 0.6)) {
             following = true
             if active >= 0 { proxy.scrollTo(active, anchor: Self.anchor) }
+        }
+    }
+}
+
+/// Apple Music style music-only dots: they fill one by one over the pause, breathe, and pop away as singing starts.
+private struct PauseDots: View {
+    @Environment(Player.self) private var player
+    let start: TimeInterval, end: TimeInterval, size: CGFloat, on: Bool
+
+    var body: some View {
+        TimelineView(.animation(paused: !(on && player.isPlaying))) { ctx in
+            let now = on ? player.time : start
+            // Lyrics light the next line 0.2 s early, so finish by then.
+            let stop = end - 0.2
+            let length = max(stop - start, 0.5)
+            let fill = end.isFinite ? min(max((now - start) / (length - 0.45), 0), 1) : 0
+            let pop = end.isFinite ? min(max((now - (stop - 0.45)) / 0.45, 0), 1) : 0
+            let breathe = on ? 1 + 0.07 * sin(ctx.date.timeIntervalSinceReferenceDate * .pi / 1.2) : 1
+            let popScale = pop < 0.4 ? 1 + 0.3 * pop : 1.12 * (1 - (pop - 0.4) / 0.6)
+            HStack(spacing: size * 0.32) {
+                ForEach(0..<3, id: \.self) { k in
+                    let f = min(max(fill * 3 - Double(k), 0), 1)
+                    Circle()
+                        .fill(.white.opacity(on ? 0.3 + 0.7 * f : 0.3))
+                        .frame(width: size * 0.42, height: size * 0.42)
+                }
+            }
+            .scaleEffect(breathe * popScale, anchor: .leading)
+            // Once sung past, they stay popped instead of coming back dim.
+            .opacity(on ? 1 - max(pop - 0.4, 0) / 0.6 : (end.isFinite && player.time >= stop ? 0 : 1))
+            .frame(height: size * 1.2)
         }
     }
 }
