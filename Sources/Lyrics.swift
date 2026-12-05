@@ -189,6 +189,8 @@ struct LyricsView: View {
     let lyrics: Lyrics?
     let loading: Bool
     @State private var active = -1
+    /// A quick line that stays lit with the next one for a moment, so it doesn't just flash (-1 = none).
+    @State private var held = -1
     @State private var following = true
     @State private var resume: Task<Void, Never>?
     @ScaledMetric(relativeTo: .title) private var size: CGFloat = 30
@@ -196,6 +198,7 @@ struct LyricsView: View {
     /// The sung line sits a little below the top, with the line before it still in view. x must stay 0.5 (centered):
     /// a leading anchor made the list scroll sideways by its side padding (text stuck to the left edge, then no follow).
     private static let anchor = UnitPoint(x: 0.5, y: 0.2)
+    private static let minLit: TimeInterval = 1.2
 
     private struct SyncKey: Hashable {
         let seek: Int
@@ -268,7 +271,7 @@ struct LyricsView: View {
     }
 
     private func row(_ line: LyricLine, _ proxy: ScrollViewProxy) -> some View {
-        let on = line.id == active
+        let on = line.id == active || line.id == held
         let away = CGFloat(min(abs(line.id - active), 3))
         return Group {
             if line.text.isEmpty {
@@ -322,21 +325,27 @@ struct LyricsView: View {
             // A hair early, so the line lights up as it's sung rather than just after.
             let now = player.time + 0.2
             let i = l.index(at: now)
-            if i != active {
+            let keep = i > 0 && !l.lines[i - 1].text.isEmpty && now < l.lines[i - 1].time + Self.minLit ? i - 1 : -1
+            if i != active || keep != held {
                 if first, active < 0 {
                     // Opening the lyrics: jump straight to the spot, no long scroll from the top.
                     active = i
+                    held = keep
                     if following, i >= 0 { proxy.scrollTo(i, anchor: Self.anchor) }
                 } else {
-                    withAnimation(.spring(duration: 0.6, bounce: 0.12)) {
+                    withAnimation(.spring(duration: keep >= 0 || held >= 0 ? 0.35 : 0.6, bounce: 0.12)) {
+                        if i != active, following { proxy.scrollTo(max(i, 0), anchor: Self.anchor) }
                         active = i
-                        if following { proxy.scrollTo(max(i, 0), anchor: Self.anchor) }
+                        held = keep
                     }
                 }
             }
             first = false
-            guard player.isPlaying, i + 1 < l.lines.count else { return }
-            try? await Task.sleep(for: .seconds(max(0.05, l.lines[i + 1].time - now)), tolerance: .milliseconds(15))
+            guard player.isPlaying else { return }
+            var wait = i + 1 < l.lines.count ? l.lines[i + 1].time - now : .infinity
+            if keep >= 0 { wait = min(wait, l.lines[keep].time + Self.minLit - now) }
+            guard wait.isFinite else { return }
+            try? await Task.sleep(for: .seconds(max(0.05, wait)), tolerance: .milliseconds(15))
         }
     }
 
