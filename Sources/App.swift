@@ -1061,8 +1061,9 @@ struct QueueList: View {
         }
         .scrollPosition($scroll)
         // Rows fade out softly at the top and bottom instead of being sliced off under the header.
+        // The top fade only kicks in once scrolled, so it never dims the shuffle/repeat pills.
         .mask {
-            LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.05),
+            LinearGradient(stops: [.init(color: geo.y > 2 ? .clear : .black, location: 0), .init(color: .black, location: 0.05),
                                    .init(color: .black, location: 0.94), .init(color: .clear, location: 1)],
                            startPoint: .top, endPoint: .bottom)
         }
