@@ -122,7 +122,7 @@ struct SettingsView: View {
         }
         .tint(.pulse)
         .onAppear { player.logListening() }
-        .task(id: player.tracks.count) { storage = await player.storageUsed() }
+        .task(id: player.tracks) { storage = await player.storageUsed() }
         .onChange(of: alwaysShuffle) { _, on in
             Haptic.select()
             if on, !player.shuffle { player.toggleShuffle() }

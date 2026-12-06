@@ -83,8 +83,21 @@ struct Lyrics: Sendable {
 
     private static func stamp(_ s: Substring) -> TimeInterval? {
         let p = s.split(separator: ":")
-        guard p.count == 2, let m = Double(p[0]), let sec = Double(p[1].replacingOccurrences(of: ",", with: ".")) else { return nil }
-        return m * 60 + sec
+        guard let last = p.last else { return nil }
+        let sec = Double(last.replacingOccurrences(of: ",", with: "."))
+        // Negative stamps break the "lines are in time order" assumption the binary search relies on.
+        guard let sec, sec >= 0 else { return nil }
+        switch p.count {
+        case 2:
+            guard let m = Double(p[0]), m >= 0 else { return nil }
+            return m * 60 + sec
+        case 3:
+            // "h:mm:ss.xx" (long podcasts and live recordings use it; these lines used to be dropped).
+            guard let h = Double(p[0]), let m = Double(p[1]), h >= 0, m >= 0, m < 60 else { return nil }
+            return h * 3600 + m * 60 + sec
+        default:
+            return nil
+        }
     }
 }
 
@@ -170,11 +183,20 @@ enum LyricsStore {
 
     /// Same song = length within 5 s (another version is timed differently). Timed lyrics first, closest length first.
     private static func best(_ found: [Record], _ duration: TimeInterval) -> Record? {
-        func off(_ r: Record) -> Double { duration > 0 ? abs((r.duration ?? duration) - duration) : 0 }
-        let close = found.filter { off($0) <= 5 }.sorted { off($0) < off($1) }
-        return close.first { $0.syncedLyrics?.isEmpty == false }
-            ?? close.first { $0.plainLyrics?.isEmpty == false }
-            ?? close.first { $0.instrumental == true }
+        // A record without a length isn't an exact match (that used to let a wrong version win over the right one).
+        func off(_ r: Record) -> Double {
+            guard duration > 0, let d = r.duration else { return duration > 0 ? 6 : 0 }
+            return abs(d - duration)
+        }
+        // Close lengths only; if nothing is close, still try what LRCLIB has (better than showing nothing).
+        let near = found.filter { off($0) <= 5 }
+        let pool = near.isEmpty ? found : near
+        let usable = pool.filter {
+            $0.syncedLyrics?.isEmpty == false || $0.plainLyrics?.isEmpty == false || $0.instrumental == true
+        }
+        // Timed lyrics are worth a little length inaccuracy; a much closer plain-only match can still win.
+        func score(_ r: Record) -> Double { off(r) + (r.syncedLyrics?.isEmpty == false ? 0 : 2) }
+        return usable.min { score($0) < score($1) }
     }
 }
 
@@ -383,5 +405,7 @@ private struct PauseDots: View {
             .opacity(on ? 1 - max(pop - 0.4, 0) / 0.6 : (end.isFinite && player.time >= stop ? 0 : 1))
             .frame(height: size * 1.2)
         }
+        // A seek while paused doesn't tick the (paused) timeline: rebuild once so dots that were already sung disappear.
+        .id(player.seekCount)
     }
 }

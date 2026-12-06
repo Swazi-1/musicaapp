@@ -764,7 +764,7 @@ struct NowPlayingView: View {
             .lineLimit(1)
             Spacer(minLength: 0)
             if player.sleepActive {
-                Button("Sleep Timer", systemImage: "moon.zzz.fill") { showSleep = true }
+                Button("Sleep Timer", systemImage: "moon.zzz.fill") { if !MenuGuard.swallowTap() { showSleep = true } }
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.6))
                     .frame(width: 28, height: 32)
@@ -773,6 +773,7 @@ struct NowPlayingView: View {
             if let t = player.current {
                 let fav = player.isFavorite(t)
                 Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.fill" : "star") {
+                    if MenuGuard.swallowTap() { return }
                     if fav { Haptic.tap() } else { Haptic.success() }
                     player.toggleFavorite(t)
                 }
@@ -821,15 +822,16 @@ struct NowPlayingView: View {
     /// Sized like Apple Music's (a bit smaller than before).
     private var transport: some View {
         HStack(spacing: 0) {
-            Button("Previous", systemImage: "backward.fill") { Haptic.tap(); player.prev() }
+            Button("Previous", systemImage: "backward.fill") { if !MenuGuard.swallowTap() { Haptic.tap(); player.prev() } }
                 .font(.system(size: 30))
             Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") {
+                if MenuGuard.swallowTap() { return }
                 Haptic.tap(.medium)
                 player.toggle()
             }
             .font(.system(size: 44))
             .contentTransition(.symbolEffect(.replace))
-            Button("Next", systemImage: "forward.fill") { Haptic.tap(); player.next() }
+            Button("Next", systemImage: "forward.fill") { if !MenuGuard.swallowTap() { Haptic.tap(); player.next() } }
                 .font(.system(size: 30))
         }
         .labelStyle(.iconOnly)
@@ -839,14 +841,18 @@ struct NowPlayingView: View {
     /// Apple Music's row: Lyrics · AirPlay (with the speaker's name) · Queue. Shuffle and repeat live in the queue.
     private var bottomRow: some View {
         HStack(spacing: 0) {
-            ToggleIcon(systemImage: pane == .lyrics ? "quote.bubble.fill" : "quote.bubble", on: pane == .lyrics) { setPane(.lyrics) }
+            ToggleIcon(systemImage: pane == .lyrics ? "quote.bubble.fill" : "quote.bubble", on: pane == .lyrics) {
+                if !MenuGuard.swallowTap() { setPane(.lyrics) }
+            }
                 .opacity(player.lyrics == nil && !player.lyricsLoading && pane != .lyrics ? 0.35 : 1)
                 .disabled(player.lyrics == nil && !player.lyricsLoading && pane != .lyrics)
                 .accessibilityLabel("Lyrics")
                 .frame(maxWidth: .infinity)
             RouteButton()
                 .frame(maxWidth: .infinity)
-            ToggleIcon(systemImage: "list.bullet", on: pane == .queue) { setPane(.queue) }
+            ToggleIcon(systemImage: "list.bullet", on: pane == .queue) {
+                if !MenuGuard.swallowTap() { setPane(.queue) }
+            }
                 .accessibilityLabel("Queue")
                 .frame(maxWidth: .infinity)
         }
@@ -1034,9 +1040,13 @@ struct QueueList: View {
             // it off screen, which cancelled the drag halfway and dropped the song in the wrong place.
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
-                    QueuePill(systemImage: "shuffle", on: player.shuffle) { Haptic.select(); player.toggleShuffle() }
+                    QueuePill(systemImage: "shuffle", on: player.shuffle) {
+                        if !MenuGuard.swallowTap() { Haptic.select(); player.toggleShuffle() }
+                    }
                         .accessibilityLabel("Shuffle")
-                    QueuePill(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) { Haptic.select(); player.cycleRepeat() }
+                    QueuePill(systemImage: player.repeatMode.icon, on: player.repeatMode != .off) {
+                        if !MenuGuard.swallowTap() { Haptic.select(); player.cycleRepeat() }
+                    }
                         .accessibilityLabel("Repeat")
                         .accessibilityValue(player.repeatMode == .one ? "One" : player.repeatMode == .all ? "All" : "Off")
                 }
@@ -1046,7 +1056,7 @@ struct QueueList: View {
                     HStack {
                         QueueHeader(text: "Playing Next")
                         Spacer()
-                        Button("Clear") { Haptic.tap(); player.clearQueue() }
+                        Button("Clear") { if !MenuGuard.swallowTap() { Haptic.tap(); player.clearQueue() } }
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.7))
                     }
@@ -1092,7 +1102,7 @@ struct QueueList: View {
     private func row(_ t: Track, index i: Int, part: QueuePart, count: Int, play: @escaping () -> Void) -> some View {
         let held = drag?.part == part && drag?.from == i
         let y = offset(part, i)
-        let song = Button { Haptic.tap(); play() } label: { QueueRow(track: t) }
+        let song = Button { if !MenuGuard.swallowTap() { Haptic.tap(); play() } } label: { QueueRow(track: t) }
             .accessibilityActions {
                 if i > 0 { Button("Move Up") { commit(part, from: i, to: i - 1, track: t) } }
                 if i < count - 1 { Button("Move Down") { commit(part, from: i, to: i + 1, track: t) } }
@@ -1440,8 +1450,16 @@ struct VolumeBar: View {
 
 final class VolumeHost {
     weak var view: MPVolumeView?
-    func set(_ v: Float) {
-        (view?.subviews.first { $0 is UISlider } as? UISlider)?.value = v
+    func set(_ value: Float) {
+        // The slider isn't guaranteed to be a direct subview on every iOS: look through the whole view tree.
+        func slider(in view: UIView) -> UISlider? {
+            if let s = view as? UISlider { return s }
+            for sub in view.subviews {
+                if let s = slider(in: sub) { return s }
+            }
+            return nil
+        }
+        if let root = view, let s = slider(in: root) { s.value = value }
     }
 }
 
