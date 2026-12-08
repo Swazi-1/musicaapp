@@ -71,6 +71,21 @@ struct StatsView: View {
                 LibraryStat(icon: "music.mic", value: "\(s.artists.count)", label: s.artists.count == 1 ? "Artist" : "Artists")
             }
 
+            SettingsGroup("Achievements", footer: Self.trophyFooter(s)) {
+                TrophiesCard(stats: s)
+            }
+
+            if let top = artists.first {
+                SettingsGroup("Top Artist") {
+                    SettingsCard {
+                        TopArtistBall(artist: top.key, seconds: top.value, cover: cover(top.key),
+                                      songs: player.tracks.filter {
+                                          ($0.artist.isEmpty ? "Unknown Artist" : $0.artist) == top.key
+                                      }.count)
+                    }
+                }
+            }
+
             SettingsGroup("Highlights") {
                 SettingsCard {
                     StatRow(icon: "flame.fill", colors: [.orange, .red], title: "Day Streak",
@@ -203,6 +218,14 @@ struct StatsView: View {
     }
 
     static func days(_ n: Int) -> String { n == 1 ? "1 day" : "\(n) days" }
+
+    /// The line under the trophy case: the next one to chase.
+    static func trophyFooter(_ s: ListenStats) -> String {
+        guard let next = Trophy.all.first(where: { !$0.unlocked(in: s) }) else {
+            return "Every trophy unlocked. Legend status."
+        }
+        return "Next trophy: \(next.title) — \(next.leftText(in: s))."
+    }
 
     /// "2026-12-4" back to a date.
     static func date(fromKey k: String) -> Date? {
@@ -389,5 +412,256 @@ private struct RediscoverRow: View {
             .opacity(songs.isEmpty ? 0.35 : 1)
         }
         .padding(.vertical, 12)
+    }
+}
+
+// MARK: - Achievements
+
+/// A listening-time trophy. Hours only go up, so every trophy is a one-way milestone.
+private struct Trophy: Identifiable {
+    let hours: Int
+    let title: String
+    let note: String
+    let icon: String
+    let colors: [Color]
+
+    var id: Int { hours }
+    var seconds: Double { Double(hours) * 3600 }
+
+    func unlocked(in s: ListenStats) -> Bool { s.seconds >= seconds }
+
+    /// "14 hr, 20 min to go", or "Unlocked".
+    func leftText(in s: ListenStats) -> String {
+        let left = seconds - s.seconds
+        if left <= 0 { return "Unlocked" }
+        if left < 3600 { return "\(max(1, Int(left / 60))) min to go" }
+        return StatsView.time(left) + " to go"
+    }
+
+    static let all: [Trophy] = [
+        Trophy(hours: 10, title: "First Spin",
+               note: "Ten hours in. Your headphones are officially warmed up.",
+               icon: "headphones", colors: [.teal, .blue]),
+        Trophy(hours: 25, title: "Warming Up",
+               note: "A full day of music, and you're just getting started.",
+               icon: "flame.fill", colors: [.orange, .red]),
+        Trophy(hours: 50, title: "Daily Dose",
+               note: "Fifty hours. Music is part of the routine now.",
+               icon: "music.note", colors: [.pink, .purple]),
+        Trophy(hours: 100, title: "Century Club",
+               note: "One hundred hours. That's a proper habit.",
+               icon: "rosette", colors: [.yellow, .orange]),
+        Trophy(hours: 200, title: "Music Lover",
+               note: "Two hundred hours. You don't just listen, you live in it.",
+               icon: "heart.fill", colors: [.pink, .red]),
+        Trophy(hours: 500, title: "Sound Collector",
+               note: "Five hundred hours. Every mood has a soundtrack.",
+               icon: "music.note.house.fill", colors: [.green, .teal]),
+        Trophy(hours: 1_000, title: "Ultimate Listener",
+               note: "A thousand hours. You know every lyric by heart.",
+               icon: "trophy.fill", colors: [.yellow, .orange]),
+        Trophy(hours: 2_000, title: "Pulse Addict",
+               note: "Two thousand hours. Silence never stood a chance.",
+               icon: "bolt.fill", colors: [.purple, .indigo]),
+        Trophy(hours: 10_000, title: "Living Legend",
+               note: "Ten thousand hours. Music is your second language.",
+               icon: "crown.fill", colors: [.iconPink, .iconPurple]),
+    ]
+}
+
+/// The trophy case: latest medal up top, progress toward the selected one, and every medal in a row.
+private struct TrophiesCard: View {
+    let stats: ListenStats
+    @State private var picked: Int?
+
+    private var latest: Trophy? { Trophy.all.last { $0.unlocked(in: stats) } }
+    private var unlockedCount: Int { Trophy.all.filter { $0.unlocked(in: stats) }.count }
+
+    /// What the card shows: the medal you tapped, else the newest one you earned, else the first.
+    private var shown: Trophy {
+        if let picked, let t = Trophy.all.first(where: { $0.hours == picked }) { return t }
+        return latest ?? Trophy.all[0]
+    }
+
+    private var previousHours: Int {
+        guard let i = Trophy.all.firstIndex(where: { $0.hours == shown.hours }), i > 0 else { return 0 }
+        return Trophy.all[i - 1].hours
+    }
+
+    /// How far you are from the previous trophy to this one, so the bar always moves.
+    private var fraction: Double {
+        let lo = Double(previousHours), hi = Double(shown.hours)
+        guard hi > lo else { return 1 }
+        return min(max((stats.seconds / 3600 - lo) / (hi - lo), 0), 1)
+    }
+
+    var body: some View {
+        let unlocked = shown.unlocked(in: stats)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 14) {
+                TrophyMedal(trophy: shown, size: 54, unlocked: unlocked)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(unlocked ? "Unlocked Trophy" : "Locked Trophy")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(unlocked ? Color.pulse : Color.secondary)
+                        Spacer(minLength: 0)
+                        Text("\(unlockedCount) of \(Trophy.all.count)")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(shown.title).font(.title3.bold())
+                    Text(shown.note)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(spacing: 6) {
+                TrophyBar(fraction: fraction)
+                HStack(spacing: 8) {
+                    Text(Self.hours(previousHours)).font(.caption2).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Text(shown.leftText(in: stats))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(unlocked ? Color.green : Color.secondary)
+                    Spacer(minLength: 0)
+                    Text(Self.hours(shown.hours)).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(Trophy.all) { t in
+                        let on = t.unlocked(in: stats)
+                        Button {
+                            Haptic.select()
+                            withAnimation(.snappy(duration: 0.25)) { picked = t.hours }
+                        } label: {
+                            VStack(spacing: 6) {
+                                TrophyMedal(trophy: t, size: 50, unlocked: on, selected: t.hours == shown.hours)
+                                Text(Self.hours(t.hours))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(on ? Color.primary : Color.secondary)
+                            }
+                            .frame(width: 62)
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(t.title), \(Self.hours(t.hours)), \(on ? "unlocked" : "locked")")
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+            .padding(.horizontal, -16)
+            .contentMargins(.horizontal, 16, for: .scrollContent)
+        }
+        .padding(.vertical, 16)
+    }
+
+    private static func hours(_ h: Int) -> String { h == 1 ? "1 hr" : "\(h.formatted()) hrs" }
+}
+
+private struct TrophyMedal: View {
+    let trophy: Trophy
+    let size: CGFloat
+    let unlocked: Bool
+    var selected = false
+
+    var body: some View {
+        ZStack {
+            if unlocked {
+                Circle().fill(LinearGradient(colors: trophy.colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+            } else {
+                Circle().fill(Color.primary.opacity(0.07))
+            }
+            Image(systemName: trophy.icon)
+                .font(.system(size: size * 0.38, weight: .semibold))
+                .foregroundStyle(unlocked ? Color.white : Color.secondary.opacity(0.55))
+        }
+        .frame(width: size, height: size)
+        .overlay(alignment: .bottomTrailing) {
+            if !unlocked {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: size * 0.16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: size * 0.32, height: size * 0.32)
+                    .background(Color.secondary.opacity(0.85), in: .circle)
+                    .overlay(Circle().strokeBorder(Color(.secondarySystemGroupedBackground), lineWidth: 1.5))
+            }
+        }
+        .overlay {
+            if selected {
+                Circle().strokeBorder(Color.pulse, lineWidth: 2.5).padding(-4)
+            }
+        }
+        .shadow(color: unlocked ? (trophy.colors.last ?? .clear).opacity(0.35) : .clear, radius: 5, y: 2)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct TrophyBar: View {
+    let fraction: Double
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.08))
+                Capsule()
+                    .fill(LinearGradient(colors: [.iconPink, .iconPurple], startPoint: .leading, endPoint: .trailing))
+                    .frame(width: g.size.width * min(max(fraction, 0), 1))
+            }
+        }
+        .frame(height: 8)
+        .animation(.easeOut(duration: 0.45), value: fraction)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The #1 artist as a big circular cover, with a crown on the ring and the hours underneath.
+private struct TopArtistBall: View {
+    let artist: String
+    let seconds: Double
+    let cover: URL?
+    let songs: Int
+
+    var body: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(LinearGradient(colors: [.iconPink.opacity(0.5), .iconPurple.opacity(0.5)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 186, height: 186)
+                    .blur(radius: 30)
+                Circle()
+                    .fill(LinearGradient(colors: [.iconPink, .iconPurple],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 164, height: 164)
+                ArtworkView(url: cover, size: 152, radius: 76)
+                    .shadow(color: .black.opacity(0.25), radius: 10, y: 6)
+            }
+            .overlay(alignment: .topTrailing) {
+                Image(systemName: "crown.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(LinearGradient(colors: [.yellow, .orange],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing), in: .circle)
+                    .overlay(Circle().strokeBorder(Color(.secondarySystemGroupedBackground), lineWidth: 3))
+                    .rotationEffect(.degrees(12))
+                    .offset(x: -8, y: 10)
+                    .accessibilityHidden(true)
+            }
+            VStack(spacing: 3) {
+                Text("Most Listened").font(.caption.weight(.semibold)).foregroundStyle(Color.pulse)
+                Text(artist).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.7)
+                Text("\(StatsView.time(seconds)) · \(songs == 1 ? "1 song" : "\(songs) songs")")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 22)
+        .accessibilityElement(children: .combine)
     }
 }
