@@ -127,6 +127,9 @@ enum LyricsStore {
         return d
     }()
 
+    /// Where saved lyrics live, for Settings → Storage.
+    static var folder: URL { dir }
+
     private static func file(_ key: String) -> URL { dir.appendingPathComponent(key + ".json", isDirectory: false) }
 
     static func saved(_ key: String) -> Saved? {

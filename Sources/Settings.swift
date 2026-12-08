@@ -15,9 +15,11 @@ struct SettingsView: View {
     @State private var exporting = false
     @State private var exportDoc: StatsDocument?
     @State private var importing = false
+    @State private var readingImport = false
     @State private var pendingImport: ListenStats?
     @State private var importFailed = false
     @State private var storage: Int64?
+    @State private var showStorage = false
 
     /// Shown in the "From Cover" preview when nothing is playing.
     private static let samplePurple = Color(hue: 0.74, saturation: 0.55, brightness: 0.4)
@@ -60,7 +62,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(CardPressStyle())
                             .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .json,
-                                          defaultFilename: "Pulse Listening Stats \(Date.now.formatted(.iso8601.year().month().day()))") { r in
+                                          defaultFilename: "Pulse Listening Stats \(Date.now.formatted(.iso8601.year().month().day())).json") { r in
                                 if case .success = r { Haptic.success() }
                             }
 
@@ -68,16 +70,50 @@ struct SettingsView: View {
                                 ActionTile(icon: "square.and.arrow.down", title: "Import Stats", subtitle: "Add to or replace yours")
                             }
                             .buttonStyle(CardPressStyle())
-                            .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { r in
+                            .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .plainText]) { r in
                                 guard case .success(let url) = r else { return }
-                                let ok = url.startAccessingSecurityScopedResource()
-                                defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                                if let data = try? Data(contentsOf: url), let s = ListenStats.imported(from: data) {
-                                    pendingImport = s
-                                } else {
-                                    importFailed = true
+                                Task { @MainActor in
+                                    pendingImport = nil
+                                    importFailed = false
+                                    readingImport = true
+                                    // The file can be in iCloud: read and parse it off the main thread.
+                                    let parsed = await Task.detached(priority: .userInitiated) { () async -> ListenStats? in
+                                        let ok = url.startAccessingSecurityScopedResource()
+                                        defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                                        guard let data = try? Data(contentsOf: url) else { return nil }
+                                        return ListenStats.imported(from: data)
+                                    }.value
+                                    readingImport = false
+                                    if let parsed { pendingImport = parsed } else { importFailed = true }
                                 }
                             }
+                        }
+
+                        // The review stays right under the two buttons, so it can't be lost while the file picker closes.
+                        if readingImport {
+                            HStack(spacing: 12) {
+                                ProgressView()
+                                Text("Reading file…").font(.footnote).foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 6)
+                        } else if let pending = pendingImport {
+                            ImportReview(stats: pending) {
+                                player.importStats(pending, merge: true)
+                                pendingImport = nil
+                                Haptic.success()
+                            } replace: {
+                                player.importStats(pending, merge: false)
+                                pendingImport = nil
+                                Haptic.success()
+                            } cancel: {
+                                pendingImport = nil
+                            }
+                        } else if importFailed {
+                            Label("That file isn't a Pulse listening stats export.", systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                                .padding(.horizontal, 4)
                         }
                     }
 
@@ -87,9 +123,13 @@ struct SettingsView: View {
                                         label: player.tracks.count == 1 ? "Song" : "Songs")
                             LibraryStat(icon: "star.fill", value: "\(player.favorites.count)",
                                         label: player.favorites.count == 1 ? "Favorite" : "Favorites")
-                            LibraryStat(icon: "internaldrive.fill",
-                                        value: storage.map { $0.formatted(.byteCount(style: .file)) } ?? "–",
-                                        label: "Storage")
+                            Button { showStorage = true } label: {
+                                LibraryStat(icon: "internaldrive.fill",
+                                            value: storage.map { $0.formatted(.byteCount(style: .file)) } ?? "–",
+                                            label: "Storage", chevron: true)
+                            }
+                            .buttonStyle(CardPressStyle())
+                            .accessibilityHint("Shows what is using storage")
                         }
                     }
 
@@ -106,19 +146,7 @@ struct SettingsView: View {
                     Button("Done", systemImage: "checkmark") { dismiss() }
                 }
             }
-            .confirmationDialog("Import Listening Stats?",
-                                isPresented: Binding(get: { pendingImport != nil }, set: { if !$0 { pendingImport = nil } }),
-                                titleVisibility: .visible, presenting: pendingImport) { s in
-                Button("Add to My Stats") { player.importStats(s, merge: true); Haptic.success() }
-                Button("Replace My Stats", role: .destructive) { player.importStats(s, merge: false); Haptic.success() }
-            } message: { s in
-                Text("This file has \(StatsView.time(s.seconds)) of listening and \(s.plays) plays.")
-            }
-            .alert("Can't Import", isPresented: $importFailed) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text("That file isn't a Pulse listening stats export.")
-            }
+            .sheet(isPresented: $showStorage) { StorageSheet() }
         }
         .tint(.pulse)
         .onAppear { player.logListening() }
@@ -450,6 +478,7 @@ struct LibraryStat: View {
     let icon: String
     let value: String
     let label: String
+    var chevron = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -460,7 +489,16 @@ struct LibraryStat: View {
                 .font(.title3.bold().monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
-            Text(label).font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 3) {
+                Text(label)
+                if chevron {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
@@ -485,5 +523,206 @@ private struct AboutFooter: View {
         .frame(maxWidth: .infinity)
         .padding(.top, 4)
         .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Storage
+
+private struct StorageEntry: Identifiable {
+    let title: String
+    let subtitle: String
+    let icon: String
+    let colors: [Color]
+    let barColor: Color
+    let bytes: Int64
+
+    var id: String { title }
+}
+
+/// Settings → Storage: what Pulse keeps on disk, split by songs, covers, lyrics and small app data.
+private struct StorageSheet: View {
+    @Environment(Player.self) private var player
+    @Environment(\.dismiss) private var dismiss
+    @State private var breakdown: StorageBreakdown?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    if let b = breakdown {
+                        let list = Self.entries(b)
+                        StorageHero(total: b.total, summary: Self.summary(b), parts: list)
+                        SettingsGroup("Breakdown") {
+                            SettingsCard {
+                                ForEach(list.indices, id: \.self) { i in
+                                    if i > 0 { CardDivider() }
+                                    StorageRow(entry: list[i])
+                                }
+                            }
+                        }
+                        Text("Covers and lyrics come back by themselves when a song plays. Deleting a song frees its file, cover and lyrics.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                    } else {
+                        ProgressView("Checking…")
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 60)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 30)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("Storage")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", systemImage: "checkmark") { dismiss() }
+                }
+            }
+        }
+        .tint(.pulse)
+        .task { breakdown = await player.storageBreakdown() }
+    }
+
+    private static func summary(_ b: StorageBreakdown) -> String {
+        "\(b.songCount == 1 ? "1 song" : "\(b.songCount) songs") plus covers, lyrics and app data"
+    }
+
+    private static func entries(_ b: StorageBreakdown) -> [StorageEntry] {
+        [
+            StorageEntry(title: "Songs", subtitle: b.songCount == 1 ? "1 file" : "\(b.songCount) files",
+                         icon: "music.note", colors: [.pink, .purple], barColor: .iconPink, bytes: b.songs),
+            StorageEntry(title: "Cover Art", subtitle: "Saved covers for the list",
+                         icon: "photo.fill", colors: [.orange, .yellow], barColor: .orange, bytes: b.artwork),
+            StorageEntry(title: "Lyrics", subtitle: "Timed and plain lyrics, kept offline",
+                         icon: "text.quote", colors: [.teal, .blue], barColor: .teal, bytes: b.lyrics),
+            StorageEntry(title: "App Data", subtitle: "Queue and song list",
+                         icon: "doc.text.fill", colors: [.gray, .secondary], barColor: .gray, bytes: b.data),
+        ]
+    }
+}
+
+private struct StorageRow: View {
+    let entry: StorageEntry
+
+    var body: some View {
+        HStack(spacing: 14) {
+            IconTile(systemImage: entry.icon, colors: entry.colors)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.title)
+                Text(entry.subtitle).font(.footnote).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Text(entry.bytes.formatted(.byteCount(style: .file)))
+                .font(.body.weight(.semibold).monospacedDigit())
+        }
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The big total and the little colored bar that shows how the categories compare.
+private struct StorageHero: View {
+    let total: Int64
+    let summary: String
+    let parts: [StorageEntry]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label("Used by Pulse", systemImage: "internaldrive.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.85))
+            Text(total.formatted(.byteCount(style: .file)))
+                .font(.system(size: 40, weight: .bold, design: .rounded))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .contentTransition(.numericText())
+            Text(summary)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.white.opacity(0.75))
+            StorageBar(parts: parts, total: total)
+                .padding(.top, 12)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(LinearGradient(colors: [.iconPink, .iconPurple], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .overlay(alignment: .topTrailing) {
+                    Circle().fill(.white.opacity(0.12)).frame(width: 160, height: 160).offset(x: 50, y: -70)
+                }
+                .clipShape(.rect(cornerRadius: 26, style: .continuous))
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct StorageBar: View {
+    let parts: [StorageEntry]
+    let total: Int64
+
+    var body: some View {
+        GeometryReader { g in
+            let shown = parts.filter { $0.bytes > 0 }
+            let gap: CGFloat = shown.count > 1 ? 3 : 0
+            let free = max(g.size.width - gap * CGFloat(max(shown.count - 1, 0)), 0)
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.22))
+                HStack(spacing: gap) {
+                    ForEach(shown) { p in
+                        Capsule()
+                            .fill(p.barColor)
+                            .frame(width: max(3, free * CGFloat(p.bytes) / CGFloat(max(total, 1))))
+                    }
+                }
+            }
+            .clipShape(Capsule())
+        }
+        .frame(height: 10)
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Import review
+
+/// Shown right under the Import button once a stats file is read, so importing never depends on a dialog
+/// surviving the file picker's dismissal.
+private struct ImportReview: View {
+    let stats: ListenStats
+    let add: () -> Void
+    let replace: () -> Void
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                IconTile(systemImage: "arrow.down.doc.fill", colors: [.green, .teal])
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Ready to Import")
+                    Text("\(StatsView.time(stats.seconds)) of listening · \(stats.plays) plays")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 10) {
+                Button("Cancel", action: cancel)
+                    .buttonStyle(.bordered)
+                    .tint(.secondary)
+                Spacer(minLength: 0)
+                Button("Replace", action: replace)
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                Button("Add", action: add)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.pulse)
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
     }
 }

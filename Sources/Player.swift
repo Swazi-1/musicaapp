@@ -158,6 +158,9 @@ enum Artwork {
         return d
     }()
 
+    /// Where the saved covers live, for Settings → Storage.
+    static var folder: URL { diskDir }
+
     private static func diskPrefix(_ url: URL) -> String {
         SHA256.hash(data: Data(url.lastPathComponent.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
     }
@@ -279,6 +282,16 @@ enum Artwork {
     static func nowPlaying(_ img: UIImage) -> MPMediaItemArtwork {
         MPMediaItemArtwork(boundsSize: img.size) { @Sendable _ in img }
     }
+}
+
+/// What Pulse keeps on disk, split up for Settings → Storage.
+struct StorageBreakdown: Sendable {
+    var songs: Int64 = 0
+    var artwork: Int64 = 0
+    var lyrics: Int64 = 0
+    var data: Int64 = 0
+    var songCount = 0
+    var total: Int64 { songs + artwork + lyrics + data }
 }
 
 @MainActor @Observable
@@ -571,14 +584,42 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             : "\(skipped.count) files couldn't be added (\(skipped.prefix(3).joined(separator: ", "))\(skipped.count > 3 ? "…" : "")). \(kinds)"
     }
 
-    /// Total size of the song files, for Settings.
-    func storageUsed() async -> Int64 {
-        let d = dir
+    /// Total size of everything Pulse keeps on disk (songs, covers, lyrics, small state files), for Settings.
+    func storageUsed() async -> Int64 { await storageBreakdown().total }
+
+    /// Where that space goes, for the Storage sheet.
+    func storageBreakdown() async -> StorageBreakdown {
+        let music = dir
+        let art = Artwork.folder
+        let lyrics = LyricsStore.folder
+        let queue = queueFile
+        let library = libraryFile
         return await Task.detached(priority: .utility) {
-            (Self.audioFiles(in: d) ?? []).reduce(Int64(0)) { sum, u in
-                sum + Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            }
+            var b = StorageBreakdown()
+            let files = Self.audioFiles(in: music) ?? []
+            b.songCount = files.count
+            b.songs = files.reduce(Int64(0)) { $0 + Self.bytes(of: $1) }
+            b.artwork = Self.bytes(in: art)
+            b.lyrics = Self.bytes(in: lyrics)
+            b.data = Self.bytes(of: queue) + Self.bytes(of: library)
+            return b
         }.value
+    }
+
+    /// Allocated size, like iPhone Storage shows it (falls back to the logical size).
+    nonisolated private static func bytes(of url: URL) -> Int64 {
+        let v = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
+        return Int64(v?.totalFileAllocatedSize ?? v?.fileAllocatedSize ?? 0)
+    }
+
+    nonisolated private static func bytes(in folder: URL) -> Int64 {
+        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
+        guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys,
+                                                        options: [.skipsHiddenFiles, .skipsPackageDescendants])
+        else { return 0 }
+        var total: Int64 = 0
+        while let file = files.nextObject() as? URL { total += bytes(of: file) }
+        return total
     }
 
     /// Title and artist as the library would show them, used to tell a re-tagged song from a different song with the same name.
