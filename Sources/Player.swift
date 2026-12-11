@@ -349,6 +349,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var metadataRefresh: Set<String> = []
     /// Imports run one after another (multi-file AirDrop can send several "Open with" events at once).
     @ObservationIgnored private var importTail: Task<Void, Never>?
+    /// Result of the copy inside the import chain, handed back to the restore caller.
+    @ObservationIgnored private var restoreOutcome: (skipped: [String], replaced: [String])?
     /// One writer at a time, so two quick library changes can't land on disk in the wrong order.
     @ObservationIgnored private var librarySaveTask: Task<Void, Never>?
     @ObservationIgnored private var positionTask: Task<Void, Never>?
@@ -545,6 +547,34 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         let added = (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
         return Track(url: url, title: title, artist: artist, added: added)
+    }
+
+    /// A restore has its own summary, so it copies the same way without setting the import alert.
+    /// It also joins the import chain, so a restore and an AirDrop import can't claim the same name.
+    func restoreBackupSongs(_ urls: [URL]) async -> (skipped: [String], replaced: [String]) {
+        restoreOutcome = nil
+        let previous = importTail
+        let work = Task { [weak self] in
+            _ = await previous?.value
+            guard let self else { return }
+            self.restoreOutcome = await self.performRestoreCopy(urls)
+        }
+        importTail = work
+        await work.value
+        let outcome = restoreOutcome ?? (skipped: [], replaced: [])
+        restoreOutcome = nil
+        return outcome
+    }
+
+    private func performRestoreCopy(_ urls: [URL]) async -> (skipped: [String], replaced: [String]) {
+        let d = dir
+        let (skipped, replaced) = await Task.detached(priority: .userInitiated) { await Self.copyIn(urls, to: d) }.value
+        if !replaced.isEmpty {
+            Artwork.forget(replaced.map { dir.appendingPathComponent($0, isDirectory: false) })
+            for name in replaced { LyricsStore.forget(name) }
+        }
+        await reload(refreshing: Set(replaced))
+        return (skipped, replaced)
     }
 
     /// Copies on a background thread so big imports don't freeze the app. Skips songs already in the library.
@@ -752,11 +782,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 }
                 continue
             }
+            // Copy next to the library first, then rename: a kill mid-copy never leaves a half song in the library.
+            let tmp = dir.appendingPathComponent(".incoming-\(dest.lastPathComponent)", isDirectory: false)
             do {
-                if fromInbox { try fm.moveItem(at: u, to: dest) } else { try fm.copyItem(at: u, to: dest) }
+                try? fm.removeItem(at: tmp)
+                if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try fm.copyItem(at: u, to: tmp) }
+                try fm.moveItem(at: tmp, to: dest)
                 // A copy keeps the original file's creation date: stamp it as added now, for Recently Added.
                 try? fm.setAttributes([.creationDate: Date.now], ofItemAtPath: dest.path)
             } catch {
+                try? fm.removeItem(at: tmp)
                 skipped.append(u.lastPathComponent)
             }
         }
@@ -830,6 +865,15 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     func toggleFavorite(_ t: Track) {
         let k = t.url.lastPathComponent
         if favorites.remove(k) == nil { favorites.insert(k) }
+        saveFavorites()
+    }
+
+    /// Restore favorites from a backup without losing any that are already here.
+    func restoreFavorites(_ names: Set<String>) {
+        let available = Set(tracks.map { $0.url.lastPathComponent })
+        let merged = favorites.union(names.intersection(available))
+        guard merged != favorites else { return }
+        favorites = merged
         saveFavorites()
     }
 
@@ -1134,6 +1178,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             }
         }
         return nil
+    }
+
+    /// Saved lyrics just changed (restore): read them again for the song that's already loaded.
+    func refreshCurrentLyrics() {
+        guard let t = current, let a = audio else { return }
+        lyricsFor = nil
+        loadLyrics(t, duration: a.duration)
     }
 
     /// Timed lyrics saved earlier, else the file's own lyrics, then LRCLIB (once per song, saved for offline after):

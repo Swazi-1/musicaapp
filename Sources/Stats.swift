@@ -50,11 +50,6 @@ struct StatsView: View {
         let streak = Self.streak(s)
         let longest = max(streak, Self.longestStreak(s))
         let best = s.days.max { $0.value < $1.value }
-        // Songs that could use a play: never played yet, or not for two weeks.
-        let never = player.tracks.filter { s.songs[$0.url.lastPathComponent] == nil }
-        let forgotten = player.tracks.filter { t in
-            s.lastPlayed[t.url.lastPathComponent].map { $0.timeIntervalSinceNow < -14 * 86400 } ?? false
-        }
         // Best-loved song of an artist, for their picture.
         func cover(_ artist: String) -> URL? {
             player.tracks.filter { ($0.artist.isEmpty ? "Unknown Artist" : $0.artist) == artist }
@@ -69,10 +64,6 @@ struct StatsView: View {
                 LibraryStat(icon: "play.fill", value: "\(s.plays)", label: s.plays == 1 ? "Play" : "Plays")
                 LibraryStat(icon: "music.note", value: "\(s.songs.count)", label: s.songs.count == 1 ? "Song" : "Songs")
                 LibraryStat(icon: "music.mic", value: "\(s.artists.count)", label: s.artists.count == 1 ? "Artist" : "Artists")
-            }
-
-            SettingsGroup("Achievements", footer: Self.trophyFooter(s)) {
-                TrophiesCard(stats: s)
             }
 
             if let top = artists.first {
@@ -102,16 +93,6 @@ struct StatsView: View {
                     CardDivider()
                     StatRow(icon: "star.fill", colors: [.pink, .purple], title: "Favorites",
                             subtitle: "Songs you starred", value: "\(player.favorites.count)")
-                }
-            }
-
-            SettingsGroup("Rediscover", footer: "▶ shuffles them. Good for songs you forgot you added.") {
-                SettingsCard {
-                    RediscoverRow(icon: "sparkles", colors: [.teal, .blue], title: "Never Played",
-                                  empty: "You've played every song", songs: never)
-                    CardDivider()
-                    RediscoverRow(icon: "clock.arrow.circlepath", colors: [.orange, .pink], title: "Not Heard in 2 Weeks",
-                                  empty: "Nothing waiting", songs: forgotten)
                 }
             }
 
@@ -179,6 +160,10 @@ struct StatsView: View {
                         }
                     }
                 }
+            }
+
+            SettingsGroup("Achievements", footer: Self.trophyFooter(s)) {
+                TrophiesCard(stats: s)
             }
 
             Button { confirmReset = true } label: {
@@ -368,7 +353,7 @@ private struct StatRow: View {
     }
 }
 
-private struct RankNumber: View {
+struct RankNumber: View {
     let n: Int
     init(_ n: Int) { self.n = n }
 
@@ -377,41 +362,6 @@ private struct RankNumber: View {
             .font(.subheadline.weight(.semibold).monospacedDigit())
             .foregroundStyle(.secondary)
             .frame(width: 18)
-    }
-}
-
-/// A kind of song that could use a play, with a button that shuffles them.
-private struct RediscoverRow: View {
-    @Environment(Player.self) private var player
-    let icon: String
-    let colors: [Color]
-    let title: String
-    let empty: String
-    let songs: [Track]
-
-    var body: some View {
-        HStack(spacing: 14) {
-            IconTile(systemImage: icon, colors: colors)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                Text(songs.isEmpty ? empty : songs.count == 1 ? "1 song" : "\(songs.count) songs")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 8)
-            Button("Shuffle \(title)", systemImage: "play.fill") {
-                Haptic.tap(.medium)
-                player.playAll(songs, shuffled: true)
-            }
-            .labelStyle(.iconOnly)
-            .font(.subheadline.weight(.bold))
-            .foregroundStyle(.white)
-            .frame(width: 36, height: 36)
-            .background(Color.pulse, in: .circle)
-            .buttonStyle(CardPressStyle())
-            .disabled(songs.isEmpty)
-            .opacity(songs.isEmpty ? 0.35 : 1)
-        }
-        .padding(.vertical, 12)
     }
 }
 

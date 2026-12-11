@@ -294,10 +294,10 @@ struct SongList: View {
                     .listRowSeparator(t.id == tracks.first?.id ? .hidden : .automatic, edges: .top)
                     .contextMenu { TrackActions(track: t) }
                     .tint(.primary) // white menu icons, like Apple Music
-                    // Swipe right = Play Next, like Apple Music. A full swipe triggers it straight away.
+                    // Swipe right = Add to Queue, like Apple Music. A full swipe triggers it straight away.
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                        Button("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") {
-                            player.playNext(t)
+                        Button("Add to Queue", systemImage: "text.line.last.and.arrowtriangle.forward") {
+                            player.addToQueue(t)
                             Haptic.success()
                         }
                         .tint(Color(red: 0.42, green: 0.47, blue: 0.96))

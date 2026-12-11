@@ -3,6 +3,11 @@ import UniformTypeIdentifiers
 
 // MARK: - Settings
 
+private enum LibrarySheet: String, Identifiable {
+    case songs, favorites, storage
+    var id: String { rawValue }
+}
+
 /// The gear button. Cards instead of a plain list: your listening on top, then each group of options as one
 /// rounded card, with small live previews (crossfade, player color) so every setting shows what it does.
 struct SettingsView: View {
@@ -19,7 +24,7 @@ struct SettingsView: View {
     @State private var pendingImport: ListenStats?
     @State private var importFailed = false
     @State private var storage: Int64?
-    @State private var showStorage = false
+    @State private var librarySheet: LibrarySheet?
 
     /// Shown in the "From Cover" preview when nothing is playing.
     private static let samplePurple = Color(hue: 0.74, saturation: 0.55, brightness: 0.4)
@@ -117,13 +122,28 @@ struct SettingsView: View {
                         }
                     }
 
+                    SettingsGroup("iCloud Backup",
+                                  footer: "Saves your songs, lyrics, listening stats and favorites to a folder you choose in iCloud Drive. Keep Pulse open while it copies. Restoring adds missing songs, lets you merge or replace stats, and merges favorites.") {
+                        BackupSettingsCard()
+                    }
+
                     SettingsGroup("Library") {
                         HStack(spacing: 12) {
-                            LibraryStat(icon: "music.note", value: "\(player.tracks.count)",
-                                        label: player.tracks.count == 1 ? "Song" : "Songs")
-                            LibraryStat(icon: "star.fill", value: "\(player.favorites.count)",
-                                        label: player.favorites.count == 1 ? "Favorite" : "Favorites")
-                            Button { showStorage = true } label: {
+                            Button { librarySheet = .songs } label: {
+                                LibraryStat(icon: "music.note", value: "\(player.tracks.count)",
+                                            label: player.tracks.count == 1 ? "Song" : "Songs", chevron: true)
+                            }
+                            .buttonStyle(CardPressStyle())
+                            .accessibilityHint("Shows your top 3 played songs")
+
+                            Button { librarySheet = .favorites } label: {
+                                LibraryStat(icon: "star.fill", value: "\(player.favorites.count)",
+                                            label: player.favorites.count == 1 ? "Favorite" : "Favorites", chevron: true)
+                            }
+                            .buttonStyle(CardPressStyle())
+                            .accessibilityHint("Shows your favorite songs")
+
+                            Button { librarySheet = .storage } label: {
                                 LibraryStat(icon: "internaldrive.fill",
                                             value: storage.map { $0.formatted(.byteCount(style: .file)) } ?? "–",
                                             label: "Storage", chevron: true)
@@ -146,7 +166,13 @@ struct SettingsView: View {
                     Button("Done", systemImage: "checkmark") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showStorage) { StorageSheet() }
+            .sheet(item: $librarySheet) { sheet in
+                switch sheet {
+                case .songs: TopSongsSheet()
+                case .favorites: FavoritesSheet()
+                case .storage: StorageSheet()
+                }
+            }
         }
         .tint(.pulse)
         .onAppear { player.logListening() }
@@ -450,7 +476,7 @@ private struct PlayerPreview: View {
 
 // MARK: - Tiles
 
-private struct ActionTile: View {
+struct ActionTile: View {
     let icon: String
     let title: String
     let subtitle: String
@@ -507,10 +533,198 @@ struct LibraryStat: View {
     }
 }
 
+// MARK: - Songs and favorites details
+
+private struct TopSongEntry {
+    let track: Track
+    let seconds: Double
+    let plays: Int
+}
+
+/// Settings → Songs: the three songs played the most, ranked like Top Songs.
+private struct TopSongsSheet: View {
+    @Environment(Player.self) private var player
+    @Environment(\.dismiss) private var dismiss
+
+    private var top: [TopSongEntry] {
+        let byName = Dictionary(player.tracks.map { ($0.url.lastPathComponent, $0) }, uniquingKeysWith: { a, _ in a })
+        let all = player.stats.songs.compactMap { pair -> TopSongEntry? in
+            guard let track = byName[pair.key] else { return nil }
+            return TopSongEntry(track: track, seconds: pair.value,
+                                plays: player.stats.songPlays[pair.key] ?? 0)
+        }
+        return Array(all.sorted {
+            $0.plays != $1.plays ? $0.plays > $1.plays : $0.seconds > $1.seconds
+        }.prefix(3))
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    if top.isEmpty {
+                        ContentUnavailableView("No Plays Yet", systemImage: "chart.bar.fill",
+                                               description: Text("Play a few songs and your top 3 show up here."))
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 40)
+                    } else {
+                        SettingsGroup("Most Played") {
+                            SettingsCard {
+                                ForEach(top.indices, id: \.self) { i in
+                                    if i > 0 { Divider().padding(.leading, 86) }
+                                    let song = top[i]
+                                    Button {
+                                        Haptic.tap()
+                                        player.play(song.track, in: top.map(\.track))
+                                        dismiss()
+                                    } label: {
+                                        TopSongRow(rank: i + 1, song: song)
+                                    }
+                                    .buttonStyle(CardPressStyle())
+                                    .accessibilityHint("Plays this song")
+                                }
+                            }
+                        }
+                        Text("A play counts after 30 seconds of a song.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 30)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("Top Songs")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", systemImage: "checkmark") { dismiss() }
+                }
+            }
+        }
+        .tint(.pulse)
+        .presentationDetents([.medium, .large])
+        // Count the song that's playing right now before ranking.
+        .onAppear { player.logListening() }
+    }
+}
+
+private struct TopSongRow: View {
+    let rank: Int
+    let song: TopSongEntry
+
+    var body: some View {
+        HStack(spacing: 12) {
+            RankNumber(rank)
+            ArtworkView(url: song.track.url, size: 44, radius: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(song.track.title).foregroundStyle(Color.primary)
+                if !song.track.artist.isEmpty {
+                    Text(song.track.artist).font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 1) {
+                if song.plays > 0 {
+                    Text(song.plays == 1 ? "1 play" : "\(song.plays) plays")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary)
+                }
+                Text(StatsView.time(song.seconds)).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 10)
+        .contentShape(.rect)
+    }
+}
+
+/// Settings → Favorites: every starred song, in library order.
+private struct FavoritesSheet: View {
+    @Environment(Player.self) private var player
+    @Environment(\.dismiss) private var dismiss
+
+    private var favorites: [Track] { player.tracks.filter { player.isFavorite($0) } }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    if favorites.isEmpty {
+                        ContentUnavailableView("No Favorites Yet", systemImage: "star",
+                                               description: Text("Tap the star in the player or a song's ⋯ menu."))
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 40)
+                    } else {
+                        SettingsGroup("Favorites") {
+                            LazyVStack(spacing: 0) {
+                                ForEach(favorites.indices, id: \.self) { i in
+                                    if i > 0 { Divider().padding(.leading, 56) }
+                                    let track = favorites[i]
+                                    Button {
+                                        Haptic.tap()
+                                        player.play(track, in: favorites)
+                                        dismiss()
+                                    } label: {
+                                        FavoriteSongRow(track: track)
+                                    }
+                                    .buttonStyle(CardPressStyle())
+                                    .accessibilityHint("Plays this song")
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .background(Color(.secondarySystemGroupedBackground),
+                                        in: .rect(cornerRadius: 22, style: .continuous))
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 30)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("Favorites")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationSubtitle(favorites.count == 1 ? "1 song" : "\(favorites.count) songs")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done", systemImage: "checkmark") { dismiss() }
+                }
+            }
+        }
+        .tint(.pulse)
+        .presentationDetents([.medium, .large])
+    }
+}
+
+private struct FavoriteSongRow: View {
+    let track: Track
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ArtworkView(url: track.url, size: 44, radius: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(track.title).foregroundStyle(Color.primary)
+                if !track.artist.isEmpty {
+                    Text(track.artist).font(.subheadline).foregroundStyle(.secondary)
+                }
+            }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            Image(systemName: "star.fill")
+                .font(.subheadline)
+                .foregroundStyle(Color.pulse)
+        }
+        .padding(.vertical, 10)
+        .contentShape(.rect)
+    }
+}
+
 private struct AboutFooter: View {
     var body: some View {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "2.0"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "2.1.2"
         VStack(spacing: 8) {
             Image("AppLogo")
                 .resizable()

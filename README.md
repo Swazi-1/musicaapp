@@ -5,7 +5,7 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
 
 ## Features
 
-- **Library:** one Songs screen with a large title, a pull-down search bar, sort (title, artist, recently added), a favorites filter and Play / Shuffle buttons. Playback follows the list you're looking at
+- **Library:** one Songs screen with a large title, a pull-down search bar, sort (title, artist, recently added), a favorites filter and Play / Shuffle buttons. Swipe a song right to add it to the queue. Playback follows the list you're looking at
 - **Adding music:** **+** opens Files, and "Open with Pulse" works from AirDrop or Files. Songs are copied in at their original quality, untouched
 - **Private storage:** songs live in a folder inside the app (Library/Application Support/Music) that the Files app doesn't show. Songs from older versions are moved there by themselves
 - **Mini player:** a floating Liquid Glass pill like Apple Music's. Swipe left/right to skip, up to open the player
@@ -16,12 +16,12 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
   - scrub bar, volume bar, and Apple Music's bottom row: Lyrics, AirPlay with the speaker's name, Queue
   - embedded lyrics (ID3 / iTunes tags)
   - ⋯ menu with Share, Sleep Timer and Delete
-- **Up Next queue:** inside the player, with shuffle and repeat on top. Swipe a song right for Play Next, or use Add to Queue. Drag the ≡ handles to reorder anything coming up.
-- **Playing bars** on the current song's cover: 5 bars from bass (left) to treble (right), from a live FFT of the song
+- **Up Next queue:** inside the player, with shuffle and repeat on top. Drag the ≡ handles to reorder anything coming up.
+- **Playing bars** on the current song's cover: 7 bars from bass (left) to treble (right), from a live FFT of the song
 - **Gapless playback and crossfade (0–12 s):** the next song is loaded ahead and starts on the exact end of the current one, or blends in
 - **Song Stats** in every song's ⋯ menu: plays, time, rank, first and last played, file details
 - **Sleep timer:** 15 to 60 min or end of song, with a soft fade-out
-- **Settings** (gear): Always Shuffle, Haptics, Player Color from Cover, stats export / import
+- **Settings** (gear): Always Shuffle, Haptics, Player Color from Cover, top 3 songs and favorites lists, stats export / import, and a full backup to a folder you choose in iCloud Drive
 - **Listening stats** (in Settings):
   - lifetime listening time
   - a chart of the last 7 days
