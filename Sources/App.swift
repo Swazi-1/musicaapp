@@ -612,21 +612,6 @@ struct NowPlayingView: View {
 
     private var bg: Color { coverColor ? player.background : Color(white: 0.32) }
 
-    @ViewBuilder private var speedChoices: some View {
-        ForEach(PlaybackSpeed.choices, id: \.self) { rate in
-            Button {
-                player.setPlaybackRate(rate)
-                Haptic.select()
-            } label: {
-                if player.playbackRate == rate {
-                    Label(PlaybackSpeed.label(rate), systemImage: "checkmark")
-                } else {
-                    Text(PlaybackSpeed.label(rate))
-                }
-            }
-        }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
@@ -792,21 +777,6 @@ struct NowPlayingView: View {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
-            // Fixed width, so switching between 1×, 1.25× and 2× never changes the title-row layout.
-            Menu {
-                speedChoices
-            } label: {
-                Text(PlaybackSpeed.label(player.playbackRate))
-                    .font(.caption.weight(.bold).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .frame(width: 58, height: 28)
-                    .background(.white.opacity(player.playbackRate == 1 ? 0.1 : 0.14), in: .capsule)
-            }
-            .menuOrder(.fixed)
-            .accessibilityLabel("Playback Speed")
-            .accessibilityValue(PlaybackSpeed.label(player.playbackRate))
             if player.sleepActive {
                 Button("Sleep Timer", systemImage: "moon.zzz.fill") { if !MenuGuard.swallowTap() { showSleep = true } }
                     .font(.subheadline)
