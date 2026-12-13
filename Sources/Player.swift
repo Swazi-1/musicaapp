@@ -21,6 +21,18 @@ enum RepeatMode: String {
     var icon: String { self == .one ? "repeat.1" : "repeat" }
 }
 
+/// Playback speed. AVAudioPlayer's rate adjustment is done by Apple without changing pitch, so 0.5×...2×
+/// keeps voices natural instead of sounding like a chipmunk.
+enum PlaybackSpeed {
+    static let choices: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+
+    static func clamp(_ rate: Double) -> Double { min(max(rate, 0.5), 2) }
+
+    static func label(_ rate: Double) -> String {
+        rate.formatted(.number.precision(.fractionLength(0...2))) + "×"
+    }
+}
+
 enum SortMode: String, CaseIterable, Identifiable {
     case title = "Title", artist = "Artist", recent = "Recently Added"
     var id: Self { self }
@@ -325,6 +337,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// File name the lyrics belong to, so repeat-one doesn't load them again.
     @ObservationIgnored private var lyricsFor: String?
     private(set) var repeatMode = RepeatMode(rawValue: UserDefaults.standard.string(forKey: "repeat") ?? "") ?? .off
+    /// Playback speed (0.5×...2×). Applied to every new player and persisted across launches.
+    private(set) var playbackRate = Player.storedPlaybackRate()
     /// Songs added with Play Next / Add to Queue. They play before the rest of the list.
     private(set) var upNext: [Track] = []
     private(set) var sleepEnd: Date?
@@ -381,6 +395,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var spectrum = Spectrum()
     @ObservationIgnored private let dir = Player.musicFolder()
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "m4b", "aac", "wav", "aif", "aiff", "aifc", "flac", "caf"]
+
+    private static func storedPlaybackRate() -> Double {
+        let d = UserDefaults.standard
+        guard d.object(forKey: "playbackRate") != nil else { return 1 }
+        return PlaybackSpeed.clamp(d.double(forKey: "playbackRate"))
+    }
 
     /// Songs live in a private folder inside the app (Library/Application Support/Music) that the Files app can't see.
     /// Older versions kept them in Documents, which Files shows: those are moved over once.
@@ -1056,6 +1076,29 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         UserDefaults.standard.set(on, forKey: "shuffle")
     }
 
+    /// Changes speed in place. AVAudioPlayer's `rate` is Apple's pitch-preserving adjustment, so the
+    /// 0.5×...2× range changes tempo without the chipmunk effect.
+    func setPlaybackRate(_ value: Double) {
+        let r = PlaybackSpeed.clamp(value)
+        guard r != playbackRate else { return }
+        playbackRate = r
+        UserDefaults.standard.set(r, forKey: "playbackRate")
+        if let a = audio {
+            a.enableRate = true
+            a.rate = Float(r)
+        }
+        if let p = preload?.player {
+            p.enableRate = true
+            p.rate = Float(r)
+        }
+        if let old = fadingOut {
+            old.enableRate = true
+            old.rate = Float(r)
+        }
+        updateNowPlaying()
+        replan()
+    }
+
     /// False if the file won't open (corrupt, half-copied), so callers can skip to the next one.
     /// `ready` is a gapless player that's already running the song.
     @discardableResult
@@ -1076,6 +1119,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         resumedListening = nil
         if audio !== a, audio !== fadingOut { audio?.stop() }
         a.delegate = self
+        a.enableRate = true
+        a.rate = Float(playbackRate)
         // No prepareToPlay(): it turns on the audio session, which would stop other apps' music
         // just from opening Pulse. play() prepares by itself.
         if ready == nil {
@@ -1145,8 +1190,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private func gaplessNext(left: TimeInterval? = nil) -> Track? {
         guard !sleepAfterSong, let a = audio else { return nil }
         // The sleep timer runs out within 7 s of this song's end: nothing more (finished() stops there by the same rule).
-        // A next song lined up anyway started at full volume and got cut off a few seconds later.
-        if let e = sleepEnd, e.timeIntervalSinceNow < (left ?? a.duration - a.currentTime) + 7 { return nil }
+        // A next song lined up anyway started at full volume and got cut off a few seconds later. `left` and the
+        // player's clock are media seconds, so convert to the wall-clock time the sleep timer uses.
+        let mediaLeft = left ?? (a.duration - a.currentTime)
+        let rate = TimeInterval(max(a.rate, 0.01))
+        if let e = sleepEnd, e.timeIntervalSinceNow < mediaLeft / rate + 7 { return nil }
         // An explicit Play Next / Add to Queue wins over Repeat One: it plays once, then whatever is current repeats.
         if let q = upNext.first { return q }
         if repeatMode == .one { return current }
@@ -1172,20 +1220,26 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             guard let self, await self.wait(untilLeft: max(6, self.crossfade + 5), a) else { return }
             guard let t = self.gaplessNext(), let p = try? AVAudioPlayer(contentsOf: t.url) else { return }
             p.delegate = self
+            p.enableRate = true
+            p.rate = Float(self.playbackRate)
             p.prepareToPlay()
             self.preload = (t, p, false)
-            // Short songs never get more than half of themselves faded.
-            let cf = min(self.crossfade, a.duration / 2, p.duration / 2)
+            // Crossfade is a wall-clock length; the players' clocks run in media seconds at their rate.
+            let rate = TimeInterval(max(a.rate, 0.01))
+            let pRate = TimeInterval(max(p.rate, 0.01))
+            let cf = min(self.crossfade, a.duration / 2 / rate, p.duration / 2 / pRate)
             if cf >= 0.5 {
                 guard await self.wait(untilLeft: cf, a), self.preload?.player === p, self.gaplessNext() == t else { return }
                 self.preload = nil
                 // Woken a little late: fade over what's really left, so the old song still reaches silence instead of cutting off.
-                self.blend(from: a, to: p, track: t, over: max(0.3, min(cf, a.duration - a.currentTime)))
+                let wallLeft = (a.duration - a.currentTime) / rate
+                self.blend(from: a, to: p, track: t, over: max(0.3, min(cf, wallLeft)))
             } else {
                 guard await self.wait(untilLeft: 1, a), self.preload?.player === p, self.gaplessNext() == t else { return }
                 // If it couldn't be scheduled, drop it: the song end then starts the next one normally instead of
                 // taking over a player that never started (silence).
-                if p.play(atTime: a.deviceCurrentTime + max(0, a.duration - a.currentTime)) {
+                let wallLeft = (a.duration - a.currentTime) / rate
+                if p.play(atTime: a.deviceCurrentTime + max(0, wallLeft)) {
                     self.preload?.armed = true
                 } else {
                     self.discardPreload()
@@ -1198,6 +1252,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private func blend(from old: AVAudioPlayer, to p: AVAudioPlayer, track t: Track, over cf: TimeInterval) {
         endFade()
         let target = old.volume
+        p.enableRate = true
+        p.rate = Float(playbackRate)
         p.volume = 0
         p.play()
         p.setVolume(target, fadeDuration: cf)
@@ -1227,10 +1283,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         start(t, ready: p)
     }
 
+    /// Waits until roughly `s` wall-clock seconds are left in `a`. The player's clock is media time, so at 2× a
+    /// 60-second song reaches its end after 30 wall seconds; timing must follow what the user hears.
     private func wait(untilLeft s: TimeInterval, _ a: AVAudioPlayer) async -> Bool {
         while !Task.isCancelled {
             guard audio === a, a.isPlaying else { return false }
-            let left = a.duration - a.currentTime - s
+            let rate = TimeInterval(max(a.rate, 0.01))
+            let left = (a.duration - a.currentTime) / rate - s
             if left <= 0 { return true }
             // One long sleep can wake up seconds late (iOS bunches timers together, more with the screen off), which missed
             // the crossfade/gapless moment and left a short gap between songs. Sleeping half the time left each round
@@ -1339,8 +1398,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         updateNowPlaying()
     }
 
-    /// A play counts after 30 seconds, like streaming services, or near the end of a shorter song so a complete
-    /// 20-second track can count too.
+    /// A play counts after 30 media seconds, like streaming services, or near the end of a shorter song so a
+    /// complete 20-second track can count too. `logListening` converts this to wall-clock time at the current rate.
     private func playThreshold(_ duration: TimeInterval) -> TimeInterval {
         guard duration.isFinite, duration > 0 else { return 30 }
         return min(30, max(1, duration * 0.9))
@@ -1356,7 +1415,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 let song = t.url.lastPathComponent
                 stats.addListening(d, from: since, to: since.addingTimeInterval(d), song: song,
                                    artist: t.artist.isEmpty ? "Unknown Artist" : t.artist)
-                let threshold = playThreshold(audio?.duration ?? 30)
+                let rate = TimeInterval(max(audio?.rate ?? 1, 0.01))
+                let threshold = playThreshold(audio?.duration ?? 30) / rate
                 if listenedThisSong < threshold, listenedThisSong + d >= threshold {
                     stats.plays += 1
                     stats.songPlays[song, default: 0] += 1
@@ -1753,8 +1813,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             MPMediaItemPropertyArtist: t.artist,
             MPMediaItemPropertyPlaybackDuration: a.duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: a.currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: a.isPlaying ? 1.0 : 0.0,
-            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyPlaybackRate: a.isPlaying ? Double(a.rate) : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: Double(a.rate),
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         if let lockArt { info[MPMediaItemPropertyArtwork] = lockArt }

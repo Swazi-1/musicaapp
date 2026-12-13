@@ -15,7 +15,8 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
   - background color taken from the cover (or plain gray in Settings)
   - scrub bar, volume bar, and Apple Music's bottom row: Lyrics, AirPlay with the speaker's name, Queue
   - embedded lyrics (ID3 / iTunes tags)
-  - ⋯ menu with Share, Sleep Timer and Delete
+  - ⋯ menu with Share, Playback Speed, Sleep Timer and Delete
+- **Playback speed:** 0.5× to 2×, pitch-preserving (Apple's AVAudioPlayer rate), with a live speed pill in the player
 - **Up Next queue:** inside the player, with shuffle and repeat on top. Drag the ≡ handles to reorder anything coming up.
 - **Playing bars** on the current song's cover: 7 bars from bass (left) to treble (right), from a live FFT of the song
 - **Gapless playback and crossfade (0–12 s):** the next song is loaded ahead and starts on the exact end of the current one, or blends in

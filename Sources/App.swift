@@ -612,6 +612,26 @@ struct NowPlayingView: View {
 
     private var bg: Color { coverColor ? player.background : Color(white: 0.32) }
 
+    private var speedBinding: Binding<Double> {
+        Binding(get: { player.playbackRate },
+                set: { player.setPlaybackRate($0); Haptic.select() })
+    }
+
+    @ViewBuilder private var speedChoices: some View {
+        ForEach(PlaybackSpeed.choices, id: \.self) { rate in
+            Button {
+                player.setPlaybackRate(rate)
+                Haptic.select()
+            } label: {
+                if player.playbackRate == rate {
+                    Label(PlaybackSpeed.label(rate), systemImage: "checkmark")
+                } else {
+                    Text(PlaybackSpeed.label(rate))
+                }
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
@@ -777,6 +797,21 @@ struct NowPlayingView: View {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
+            if player.playbackRate != 1 {
+                Menu {
+                    speedChoices
+                } label: {
+                    Text(PlaybackSpeed.label(player.playbackRate))
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(.white.opacity(0.14), in: .capsule)
+                }
+                .menuOrder(.fixed)
+                .accessibilityLabel("Playback Speed")
+                .accessibilityValue(PlaybackSpeed.label(player.playbackRate))
+            }
             if player.sleepActive {
                 Button("Sleep Timer", systemImage: "moon.zzz.fill") { if !MenuGuard.swallowTap() { showSleep = true } }
                     .font(.subheadline)
@@ -803,6 +838,13 @@ struct NowPlayingView: View {
                         Button { showSleep = true } label: {
                             Label("Sleep Timer", systemImage: "moon.zzz")
                             if let s = player.sleepStatus { Text(s) }
+                        }
+                    }
+                    Section {
+                        Picker("Playback Speed", selection: speedBinding) {
+                            ForEach(PlaybackSpeed.choices, id: \.self) { rate in
+                                Text(PlaybackSpeed.label(rate)).tag(rate)
+                            }
                         }
                     }
                     Section { DeleteSongButton(track: t) }
