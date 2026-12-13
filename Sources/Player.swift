@@ -1,6 +1,7 @@
 import Accelerate
 import AVFoundation
 import CryptoKit
+import Dispatch
 import ImageIO
 import MediaPlayer
 import Observation
@@ -110,10 +111,17 @@ struct ListenStats: Codable {
 
     /// nil if the file isn't a stats export (any JSON object would decode to empty stats, so those are refused too).
     static func imported(from data: Data) -> ListenStats? {
+        // A stats export always has at least one of these keys; `{}` would also decode (every field is optional) and
+        // must still be refused. Checking for the keys, not for nonzero totals, accepts a freshly reset profile too.
+        let keys: Set<String> = ["since", "seconds", "plays", "artists", "songs", "songPlays", "days",
+                                 "firstPlayed", "lastPlayed", "hours"]
+        guard let json = try? JSONSerialization.jsonObject(with: data),
+              let object = json as? [String: Any],
+              object.keys.contains(where: { keys.contains($0) }) else { return nil }
         let iso = JSONDecoder()
         iso.dateDecodingStrategy = .iso8601
-        guard let s = (try? iso.decode(ListenStats.self, from: data)) ?? (try? JSONDecoder().decode(ListenStats.self, from: data)),
-              s.seconds > 0 || s.plays > 0 || !s.days.isEmpty else { return nil }
+        guard let s = (try? iso.decode(ListenStats.self, from: data)) ?? (try? JSONDecoder().decode(ListenStats.self, from: data))
+        else { return nil }
         return s
     }
 }
@@ -146,6 +154,8 @@ enum Artwork {
         return c
     }()
     static let defaultBackground = Color(white: 0.18)
+    /// Posted with the file URLs whose saved covers were cleared, so visible rows reload a replaced cover.
+    static let cacheCleared = Notification.Name("PulseArtworkCacheCleared")
 
     private static func key(_ url: URL, _ px: CGFloat) -> NSString { "\(url.lastPathComponent)#\(Int(px))" as NSString }
 
@@ -180,14 +190,18 @@ enum Artwork {
             guard let dash = f.firstIndex(of: "-"), gone.contains(String(f[..<dash])) else { continue }
             try? fm.removeItem(at: diskDir.appendingPathComponent(f, isDirectory: false))
         }
+        // Rows keep their own copy of a loaded image; tell them this song's cover is no longer current.
+        NotificationCenter.default.post(name: Self.cacheCleared, object: Set(urls))
     }
 
     /// Instant cache check: .some(image), .some(nil) when the song has no art, nil when not loaded yet.
     static func cached(_ url: URL, px: CGFloat) -> UIImage?? {
         if let hit = cache.object(forKey: key(url, px)) { return .some(hit as? UIImage) }
-        // Saved on disk from an earlier launch: a few KB, decodes in well under a millisecond.
+        // Saved on disk from an earlier launch: a few KB. `UIImage(data:)` decodes lazily, unlike
+        // `preparingForDisplay()`, which Apple documents as synchronous and says not to use on the main thread.
+        // This method is called from view bodies, so it must stay cheap.
         guard px <= diskMaxPx, let data = FileManager.default.contents(atPath: diskURL(url, px).path) else { return nil }
-        let img = data.isEmpty ? nil : UIImage(data: data)?.preparingForDisplay()
+        let img = data.isEmpty ? nil : UIImage(data: data)
         remember(img, url, px)
         return .some(img)
     }
@@ -353,6 +367,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var restoreOutcome: (skipped: [String], replaced: [String])?
     /// One writer at a time, so two quick library changes can't land on disk in the wrong order.
     @ObservationIgnored private var librarySaveTask: Task<Void, Never>?
+    /// Serial writer for queue.json: encoding a shuffled whole-library order is not main-actor work.
+    @ObservationIgnored private let queueSaver = DispatchQueue(label: "Pulse.queue-save", qos: .utility)
     @ObservationIgnored private var positionTask: Task<Void, Never>?
     /// Seconds already counted towards a play for the song restored at launch, so a relaunch mid-song doesn't count it twice.
     @ObservationIgnored private var resumedListening: (name: String, seconds: Double)?
@@ -374,10 +390,18 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         let music = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Music", isDirectory: true)
         try? fm.createDirectory(at: music, withIntermediateDirectories: true)
+        // An import or restore killed between its temp copy and the final rename leaves a hidden ".incoming-" file.
+        // It is not a song, and the library/storage screens skip hidden files, so it would leak forever.
+        for old in (try? fm.contentsOfDirectory(at: music, includingPropertiesForKeys: nil, options: [])) ?? []
+        where old.lastPathComponent.hasPrefix(".incoming-") {
+            try? fm.removeItem(at: old)
+        }
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         for folder in [docs, docs.appendingPathComponent("Inbox", isDirectory: true)] {
             let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
             for u in files where exts.contains(u.pathExtension.lowercased()) {
+                // Leave a file the player can't open where it is; the import path will report it to the user.
+                guard opens(u) else { continue }
                 let dest = music.appendingPathComponent(u.lastPathComponent, isDirectory: false)
                 // Never overwrite: a clash leaves the old file where it is.
                 if !fm.fileExists(atPath: dest.path) { try? fm.moveItem(at: u, to: dest) }
@@ -397,6 +421,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// What plays after the queue (wraps around when repeating all). Capped so huge libraries stay fast.
     var upcoming: [Track] {
+        // Repeat One only has the current song coming up. While Playing Next still has songs, they are shown there
+        // instead; this section would be a lie (the last queued song is what repeats after them).
+        if repeatMode == .one {
+            guard upNext.isEmpty, let c = current else { return [] }
+            return [c]
+        }
         let o = order
         guard let a = anchor, let i = o.firstIndex(of: a) else { return Array(o.prefix(100)) }
         var rest = Array(o[(i + 1)...].prefix(100))
@@ -487,8 +517,23 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         let refresh = metadataRefresh
         metadataRefresh.removeAll()
         let before = Set(tracks.map(\.url))
-        // Files removed outside the app (Files, a computer): drop their saved covers too.
-        Artwork.forget(before.subtracting(urls).map { $0 })
+        // Files removed outside the app (Files, a computer): drop everything keyed by their name too. A new file
+        // with the same name must not inherit the old song's stats, favorite or lyrics.
+        let removed = before.subtracting(urls)
+        if !removed.isEmpty {
+            Artwork.forget(Array(removed))
+            let names = Set(removed.map(\.lastPathComponent))
+            for name in names {
+                LyricsStore.forget(name)
+                stats.forgetSong(name)
+            }
+            let favoriteCount = favorites.count
+            favorites.subtract(names)
+            if favorites.count != favoriteCount { saveFavorites() }
+            stats.save()
+            if let t = pendingDelete, names.contains(t.url.lastPathComponent) { pendingDelete = nil }
+            if let t = infoTrack, names.contains(t.url.lastPathComponent) { infoTrack = nil }
+        }
         let fresh = urls.filter { !before.contains($0) || refresh.contains($0.lastPathComponent) }
         var loaded: [Track] = []
         if !fresh.isEmpty {
@@ -534,6 +579,26 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             current = fixed(c)
             updateNowPlaying()
         }
+        if let t = pendingDelete { pendingDelete = byURL[t.url] }
+        if let t = infoTrack { infoTrack = byURL[t.url] }
+    }
+
+    /// Reloads the playing song's cover after its file was replaced. `Artwork.forget` clears the caches, but the
+    /// player (and lock screen) holds its own image, so without this it kept the old cover until the next song.
+    private func refreshCurrentArtwork() {
+        guard let t = current else { return }
+        art = Artwork.anySmall(t.url)
+        background = art.map { Artwork.background(of: $0) } ?? Artwork.defaultBackground
+        lockArt = Artwork.nowPlaying(art ?? Artwork.placeholder)
+        updateNowPlaying()
+        Task {
+            let (img, bg) = await Artwork.forPlayer(t.url)
+            guard current?.url == t.url else { return }
+            art = img
+            background = bg
+            lockArt = Artwork.nowPlaying(img ?? Artwork.placeholder)
+            updateNowPlaying()
+        }
     }
 
     nonisolated static func load(_ url: URL) async -> Track {
@@ -574,6 +639,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             for name in replaced { LyricsStore.forget(name) }
         }
         await reload(refreshing: Set(replaced))
+        if let c = current, replaced.contains(c.url.lastPathComponent) { refreshCurrentArtwork() }
         return (skipped, replaced)
     }
 
@@ -604,6 +670,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             if let c = current, replaced.contains(c.url.lastPathComponent) {
                 lyricsFor = nil
                 loadLyrics(c, duration: duration)
+                refreshCurrentArtwork()
             }
         } else {
             await reload()
@@ -704,6 +771,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         return similarity(at, bt) >= 0.8
     }
 
+    /// True when the playback engine can open the file and it has a real duration. A file with an audio extension
+    /// but a broken/renamed body used to enter the library and only fail when the user pressed play.
+    nonisolated private static func opens(_ url: URL) -> Bool {
+        guard let player = try? AVAudioPlayer(contentsOf: url),
+              player.duration.isFinite, player.duration > 0 else { return false }
+        return true
+    }
+
     /// Returns the names of the files that couldn't be added, and of the songs replaced by a new version.
     nonisolated private static func copyIn(_ urls: [URL], to dir: URL) async -> (skipped: [String], replaced: [String]) {
         let fm = FileManager.default
@@ -733,6 +808,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 if !fm.fileExists(atPath: dir.appendingPathComponent(u.lastPathComponent, isDirectory: false).path) {
                     skipped.append(u.lastPathComponent)
                 }
+                continue
+            }
+            guard opens(src) else {
+                skipped.append(u.lastPathComponent)
+                if fromInbox { try? fm.removeItem(at: u) }
                 continue
             }
             let base = u.deletingPathExtension().lastPathComponent, ext = u.pathExtension
@@ -772,7 +852,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 let added = (try? dest.resourceValues(forKeys: [.creationDateKey]).creationDate)
                 do {
                     try? fm.removeItem(at: tmp)
-                    if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try fm.copyItem(at: u, to: tmp) }
+                    if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try PulseBackup.coordinatedCopy(from: u, to: tmp) }
                     _ = try fm.replaceItemAt(dest, withItemAt: tmp)
                     if let added { try? fm.setAttributes([.creationDate: added], ofItemAtPath: dest.path) }
                     replaced.append(dest.lastPathComponent)
@@ -786,7 +866,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             let tmp = dir.appendingPathComponent(".incoming-\(dest.lastPathComponent)", isDirectory: false)
             do {
                 try? fm.removeItem(at: tmp)
-                if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try fm.copyItem(at: u, to: tmp) }
+                if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try PulseBackup.coordinatedCopy(from: u, to: tmp) }
                 try fm.moveItem(at: tmp, to: dest)
                 // A copy keeps the original file's creation date: stamp it as added now, for Recently Added.
                 try? fm.setAttributes([.creationDate: Date.now], ofItemAtPath: dest.path)
@@ -801,7 +881,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     func delete(_ t: Track) {
-        let wasCurrent = current == t, wasPlaying = isPlaying
+        let wasCurrent = current?.url == t.url, wasPlaying = isPlaying
         // Its last stretch counts in the totals now, before its own numbers go below: counted later (when the next song
         // starts) it brought them back, so the deleted song stayed in the stats and a new file with its name inherited them.
         if wasCurrent { logListening(); playingSince = nil }
@@ -809,11 +889,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         Artwork.forget([t.url])
         // The list position moves to the song before it while the order still has it, so playing on goes to the song
         // after the deleted one (the whole library's order is the library itself: removing it first lost the spot).
-        if anchor == t {
+        if anchor?.url == t.url {
             let o = order
-            if let i = o.firstIndex(of: t) { anchor = i > 0 ? o[i - 1] : nil }
+            if let i = o.firstIndex(where: { $0.url == t.url }) { anchor = i > 0 ? o[i - 1] : nil }
         }
-        tracks.removeAll { $0 == t }
+        tracks.removeAll { $0.url == t.url }
         if favorites.remove(t.url.lastPathComponent) != nil { saveFavorites() }
         // Its own plays and times go too, so a later song with the same file name starts from zero.
         stats.forgetSong(t.url.lastPathComponent)
@@ -1067,8 +1147,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         // The sleep timer runs out within 7 s of this song's end: nothing more (finished() stops there by the same rule).
         // A next song lined up anyway started at full volume and got cut off a few seconds later.
         if let e = sleepEnd, e.timeIntervalSinceNow < (left ?? a.duration - a.currentTime) + 7 { return nil }
-        if repeatMode == .one { return current }
+        // An explicit Play Next / Add to Queue wins over Repeat One: it plays once, then whatever is current repeats.
         if let q = upNext.first { return q }
+        if repeatMode == .one { return current }
         let o = order
         guard !o.isEmpty else { return nil }
         guard let an = anchor, let i = o.firstIndex(of: an) else { return o.first }
@@ -1137,8 +1218,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// Takes over a next song that's already playing, moving the queue/list along like next() would.
     private func adopt(_ t: Track, _ p: AVAudioPlayer) {
-        if repeatMode != .one {
-            if !upNext.isEmpty { upNext.removeFirst() } else { anchor = t }
+        // A queued song is consumed whatever the repeat mode is; only a list step moves the anchor.
+        if let q = upNext.first, q.url == t.url {
+            upNext.removeFirst()
+        } else if repeatMode != .one {
+            anchor = t
         }
         start(t, ready: p)
     }
@@ -1255,6 +1339,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         updateNowPlaying()
     }
 
+    /// A play counts after 30 seconds, like streaming services, or near the end of a shorter song so a complete
+    /// 20-second track can count too.
+    private func playThreshold(_ duration: TimeInterval) -> TimeInterval {
+        guard duration.isFinite, duration > 0 else { return 30 }
+        return min(30, max(1, duration * 0.9))
+    }
+
     /// Adds the time played since the last check to the stats, then starts a new stretch if still playing.
     /// Runs on every play/pause/song change, so it costs nothing while music plays.
     func logListening() {
@@ -1265,8 +1356,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 let song = t.url.lastPathComponent
                 stats.addListening(d, from: since, to: since.addingTimeInterval(d), song: song,
                                    artist: t.artist.isEmpty ? "Unknown Artist" : t.artist)
-                // A "play" = 30 seconds of the same song, like streaming services count it.
-                if listenedThisSong < 30, listenedThisSong + d >= 30 {
+                let threshold = playThreshold(audio?.duration ?? 30)
+                if listenedThisSong < threshold, listenedThisSong + d >= threshold {
                     stats.plays += 1
                     stats.songPlays[song, default: 0] += 1
                 }
@@ -1283,7 +1374,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             stats.merge(s)
         } else {
             stats = s
-            // The playing song starts its 30 seconds again instead of adding a play onto the imported numbers.
+            // The playing song starts its play threshold again instead of adding a play onto the imported numbers.
             listenedThisSong = 0
             resumedListening = nil
             UserDefaults.standard.removeObject(forKey: "listenedSeconds")
@@ -1477,7 +1568,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             releaseSession()
             return
         }
-        if repeatMode == .one { start(t); return }
+        if repeatMode == .one, upNext.isEmpty { start(t); return }
         // End of the list with repeat off (or nothing left that opens).
         if !advance() {
             isPlaying = false
@@ -1555,7 +1646,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         d.set(time, forKey: "lastTime")
         d.set(listenedThisSong, forKey: "listenedSeconds")
         d.set(current?.url.lastPathComponent, forKey: "listenedSong")
-        saveQueue()
+        saveQueue(flush: true)
     }
 
     /// Keeps the saved position close while playing, so a background kill doesn't lose hours of a long book.
@@ -1587,11 +1678,27 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private let queueFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("queue.json", isDirectory: false)
 
-    private func saveQueue() {
-        let name = { (t: Track) -> String in t.url.lastPathComponent }
-        let q = SavedQueue(upNext: upNext.map(name), context: context?.map(name), followsLibrary: contextFollowsLibrary,
-                           shuffled: shuffle ? shuffled.map(name) : [], anchor: anchor.map(name))
-        try? JSONEncoder().encode(q).write(to: queueFile, options: .atomic)
+    private func saveQueue(flush: Bool = false) {
+        // Encode a snapshot on a serial background queue: with shuffle on, or a whole-library custom sort, this can
+        // be every file name in the library. `flush` is used when the app is going to the background, where a
+        // detached write might not get a chance to finish.
+        let next = upNext
+        let list = context
+        let follows = contextFollowsLibrary
+        let order = shuffle ? shuffled : []
+        let anchor = self.anchor
+        let file = queueFile
+        let write = {
+            let name = { (t: Track) -> String in t.url.lastPathComponent }
+            let q = SavedQueue(upNext: next.map(name), context: list?.map(name), followsLibrary: follows,
+                               shuffled: order.map(name), anchor: anchor.map(name))
+            try? JSONEncoder().encode(q).write(to: file, options: .atomic)
+        }
+        if flush {
+            queueSaver.sync(execute: write)
+        } else {
+            queueSaver.async(execute: write)
+        }
     }
 
     /// True if a saved shuffle order came back (then it isn't reshuffled).

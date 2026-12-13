@@ -124,6 +124,11 @@ enum LyricsStore {
         let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Lyrics", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        // A restore killed between its temp copy and the final replace leaves a hidden ".incoming-" file.
+        for old in (try? FileManager.default.contentsOfDirectory(at: d, includingPropertiesForKeys: nil, options: [])) ?? []
+        where old.lastPathComponent.hasPrefix(".incoming-") {
+            try? FileManager.default.removeItem(at: old)
+        }
         return d
     }()
 

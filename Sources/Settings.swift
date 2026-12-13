@@ -585,7 +585,7 @@ private struct TopSongsSheet: View {
                                 }
                             }
                         }
-                        Text("A play counts after 30 seconds of a song.")
+                        Text("A play counts after 30 seconds, or near the end of a shorter song.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 4)

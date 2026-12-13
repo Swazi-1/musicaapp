@@ -129,7 +129,7 @@ struct StatsView: View {
             }
 
             if !songs.isEmpty {
-                SettingsGroup("Top Songs", footer: "Ranked by plays. A play counts after 30 seconds of the song.") {
+                SettingsGroup("Top Songs", footer: "Ranked by plays. A play counts after 30 seconds, or near the end of a shorter song.") {
                     SettingsCard {
                         ForEach(songs.indices, id: \.self) { i in
                             let e = songs[i]

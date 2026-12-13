@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -49,9 +50,11 @@ struct BackupManifest: Codable, Sendable {
         guard FileManager.default.fileExists(atPath: f.path) else { throw BackupError.notABackup }
         let d = JSONDecoder()
         d.dateDecodingStrategy = .iso8601
-        do { return try d.decode(BackupManifest.self, from: Data(contentsOf: f)) }
-        catch is DecodingError { throw BackupError.notABackup }
-        catch { throw BackupError.unreadable }
+        return try PulseBackup.coordinatedRead(f) { url in
+            do { return try d.decode(BackupManifest.self, from: Data(contentsOf: url)) }
+            catch is DecodingError { throw BackupError.notABackup }
+            catch { throw BackupError.unreadable }
+        }
     }
 }
 
@@ -74,7 +77,27 @@ enum PulseBackup {
     static let favoritesName = "favorites.json"
 
     static func makeBackup(in parent: URL, songs: [URL], lyricsFolder: URL,
-                           stats: Data, favorites: [String], version: String) throws -> BackupManifest {
+                           stats: Data, favorites: [String], version: String,
+                           isCancelled: @escaping () -> Bool = { false }) throws -> BackupManifest {
+        // A folder in iCloud Drive is an iCloud document: Apple says file coordination is mandatory there.
+        // Coordinating the parent also keeps the iCloud daemon from inspecting the folder halfway through a copy.
+        var coordError: NSError?
+        var result: Result<BackupManifest, Error>?
+        NSFileCoordinator().coordinate(writingItemAt: parent, options: .forMerging, error: &coordError) { url in
+            result = Result {
+                try writeBackup(in: url, songs: songs, lyricsFolder: lyricsFolder,
+                                stats: stats, favorites: favorites, version: version,
+                                isCancelled: isCancelled)
+            }
+        }
+        if let coordError { throw coordError }
+        guard let result else { throw BackupError.unreadable }
+        return try result.get()
+    }
+
+    private static func writeBackup(in parent: URL, songs: [URL], lyricsFolder: URL,
+                                    stats: Data, favorites: [String], version: String,
+                                    isCancelled: @escaping () -> Bool) throws -> BackupManifest {
         let fm = FileManager.default
         let stamp = DateFormatter()
         stamp.locale = Locale(identifier: "en_US_POSIX")
@@ -87,11 +110,19 @@ enum PulseBackup {
             dest = parent.appendingPathComponent("\(name) \(n)", isDirectory: true)
             n += 1
         }
-        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+
+        // A killed backup leaves a hidden staging folder, never a folder that looks restorable.
+        for old in (try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil, options: [])) ?? []
+        where old.lastPathComponent.hasPrefix(".PulseBackup-") {
+            try? fm.removeItem(at: old)
+        }
+
+        let staging = parent.appendingPathComponent(".PulseBackup-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
 
         do {
-            let music = dest.appendingPathComponent("Music", isDirectory: true)
-            let lyrics = dest.appendingPathComponent("Lyrics", isDirectory: true)
+            let music = staging.appendingPathComponent("Music", isDirectory: true)
+            let lyrics = staging.appendingPathComponent("Lyrics", isDirectory: true)
             try fm.createDirectory(at: music, withIntermediateDirectories: true)
             try fm.createDirectory(at: lyrics, withIntermediateDirectories: true)
 
@@ -100,6 +131,7 @@ enum PulseBackup {
             var bytes: Int64 = 0
 
             for src in songs {
+                if isCancelled() { throw CancellationError() }
                 guard fm.fileExists(atPath: src.path) else { skipped += 1; continue }
                 let to = music.appendingPathComponent(src.lastPathComponent, isDirectory: false)
                 guard !fm.fileExists(atPath: to.path) else { skipped += 1; continue }
@@ -116,6 +148,7 @@ enum PulseBackup {
             let lyricFiles = (try? fm.contentsOfDirectory(at: lyricsFolder, includingPropertiesForKeys: nil,
                                                           options: .skipsHiddenFiles)) ?? []
             for src in lyricFiles where src.pathExtension.lowercased() == "json" {
+                if isCancelled() { throw CancellationError() }
                 let to = lyrics.appendingPathComponent(src.lastPathComponent, isDirectory: false)
                 guard !fm.fileExists(atPath: to.path) else { continue }
                 if (try? fm.copyItem(at: src, to: to)) != nil {
@@ -124,12 +157,14 @@ enum PulseBackup {
                 }
             }
 
-            let statsFile = dest.appendingPathComponent(Self.statsName, isDirectory: false)
+            if isCancelled() { throw CancellationError() }
+
+            let statsFile = staging.appendingPathComponent(Self.statsName, isDirectory: false)
             try stats.write(to: statsFile, options: .atomic)
             bytes += Int64(stats.count)
 
             let favData = try JSONEncoder().encode(favorites)
-            try favData.write(to: dest.appendingPathComponent(Self.favoritesName, isDirectory: false), options: .atomic)
+            try favData.write(to: staging.appendingPathComponent(Self.favoritesName, isDirectory: false), options: .atomic)
             bytes += Int64(favData.count)
 
             let manifest = BackupManifest(version: version, created: .now,
@@ -138,25 +173,60 @@ enum PulseBackup {
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             enc.dateEncodingStrategy = .iso8601
-            try enc.encode(manifest).write(to: dest.appendingPathComponent("manifest.json", isDirectory: false),
+            try enc.encode(manifest).write(to: staging.appendingPathComponent("manifest.json", isDirectory: false),
                                            options: .atomic)
+            if isCancelled() { throw CancellationError() }
+            try fm.moveItem(at: staging, to: dest)
             return manifest
         } catch {
-            try? fm.removeItem(at: dest)
+            try? fm.removeItem(at: staging)
             throw error
         }
+    }
+
+    /// Copies through a file coordinator, so a source in iCloud Drive is read with the daemon's cooperation.
+    /// The destination is always app-local, so only the source needs coordinated access.
+    static func coordinatedCopy(from src: URL, to dest: URL) throws {
+        var coordError: NSError?
+        var copyError: Error?
+        var copied = false
+        NSFileCoordinator().coordinate(readingItemAt: src, options: [], error: &coordError) { read in
+            do {
+                try FileManager.default.copyItem(at: read, to: dest)
+                copied = true
+            } catch {
+                copyError = error
+            }
+        }
+        if let coordError { throw coordError }
+        if let copyError { throw copyError }
+        guard copied else { throw BackupError.unreadable }
+    }
+
+    /// Reads through a file coordinator. Used for manifests, stats and favorites in a user-picked iCloud folder.
+    static func coordinatedRead<T>(_ url: URL, _ body: (URL) throws -> T) throws -> T {
+        var coordError: NSError?
+        var result: Result<T, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { read in
+            result = Result { try body(read) }
+        }
+        if let coordError { throw coordError }
+        guard let result else { throw BackupError.unreadable }
+        return try result.get()
     }
 
     static func songURLs(in folder: URL) throws -> [URL] {
         let fm = FileManager.default
         let music = folder.appendingPathComponent("Music", isDirectory: true)
         guard fm.fileExists(atPath: music.path) else { return [] }
-        do {
-            let files = try fm.contentsOfDirectory(at: music, includingPropertiesForKeys: nil,
-                                                   options: .skipsHiddenFiles)
-            return files.filter { Player.exts.contains($0.pathExtension.lowercased()) }
-        } catch {
-            throw BackupError.unreadable
+        return try PulseBackup.coordinatedRead(music) { url in
+            do {
+                let files = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
+                                                                        options: .skipsHiddenFiles)
+                return files.filter { Player.exts.contains($0.pathExtension.lowercased()) }
+            } catch {
+                throw BackupError.unreadable
+            }
         }
     }
 
@@ -164,28 +234,33 @@ enum PulseBackup {
         let fm = FileManager.default
         let lyrics = folder.appendingPathComponent("Lyrics", isDirectory: true)
         guard fm.fileExists(atPath: lyrics.path) else { return [] }
-        do {
-            let files = try fm.contentsOfDirectory(at: lyrics, includingPropertiesForKeys: nil,
-                                                   options: .skipsHiddenFiles)
-            return files.filter { $0.pathExtension.lowercased() == "json" }
-        } catch {
-            throw BackupError.unreadable
+        return try PulseBackup.coordinatedRead(lyrics) { url in
+            do {
+                let files = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil,
+                                                                        options: .skipsHiddenFiles)
+                return files.filter { $0.pathExtension.lowercased() == "json" }
+            } catch {
+                throw BackupError.unreadable
+            }
         }
     }
 
     static func statsData(at folder: URL) throws -> Data? {
         let f = folder.appendingPathComponent(statsName, isDirectory: false)
         guard FileManager.default.fileExists(atPath: f.path) else { return nil }
-        do { return try Data(contentsOf: f) }
-        catch { throw BackupError.unreadable }
+        return try PulseBackup.coordinatedRead(f) { url in
+            do { return try Data(contentsOf: url) }
+            catch { throw BackupError.unreadable }
+        }
     }
 
     static func favorites(at folder: URL) throws -> [String]? {
         let f = folder.appendingPathComponent(favoritesName, isDirectory: false)
         guard FileManager.default.fileExists(atPath: f.path) else { return nil }
-        let data: Data
-        do { data = try Data(contentsOf: f) }
-        catch { throw BackupError.unreadable }
+        let data = try PulseBackup.coordinatedRead(f) { url in
+            do { return try Data(contentsOf: url) }
+            catch { throw BackupError.unreadable }
+        }
         do { return try JSONDecoder().decode([String].self, from: data) }
         catch { throw BackupError.notABackup }
     }
@@ -205,7 +280,7 @@ enum PulseBackup {
             let tmp = folder.appendingPathComponent(".incoming-\(src.lastPathComponent)", isDirectory: false)
             do {
                 try? fm.removeItem(at: tmp)
-                try fm.copyItem(at: src, to: tmp)
+                try coordinatedCopy(from: src, to: tmp)
                 if fm.fileExists(atPath: to.path) {
                     _ = try fm.replaceItemAt(to, withItemAt: tmp)
                 } else {
@@ -412,8 +487,6 @@ struct BackupSettingsCard: View {
         guard busy == nil else { return }
         busy = "Backing up…"
         notice = nil
-        let background = UIApplication.shared.beginBackgroundTask(withName: "Pulse Backup")
-        defer { if background != .invalid { UIApplication.shared.endBackgroundTask(background) } }
 
         let access = folder.startAccessingSecurityScopedResource()
         defer { if access { folder.stopAccessingSecurityScopedResource() } }
@@ -431,11 +504,20 @@ struct BackupSettingsCard: View {
         let favorites = Array(player.favorites).sorted()
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.1.2"
 
+        let work = Task.detached(priority: .userInitiated) {
+            try PulseBackup.makeBackup(in: folder, songs: songs, lyricsFolder: lyrics,
+                                       stats: stats, favorites: favorites, version: version,
+                                       isCancelled: { withUnsafeCurrentTask { $0?.isCancelled ?? false } })
+        }
+        // A large library can outlive the background window. Cancel the copy when iOS asks for the task back
+        // instead of letting the system kill the app and leave a half-written backup behind.
+        let background = UIApplication.shared.beginBackgroundTask(withName: "Pulse Backup") {
+            work.cancel()
+        }
+        defer { if background != .invalid { UIApplication.shared.endBackgroundTask(background) } }
+
         do {
-            let manifest = try await Task.detached(priority: .userInitiated) {
-                try PulseBackup.makeBackup(in: folder, songs: songs, lyricsFolder: lyrics,
-                                           stats: stats, favorites: favorites, version: version)
-            }.value
+            let manifest = try await work.value
             busy = nil
             if manifest.skipped > 0 {
                 show("Backed up \(manifest.songs) songs. \(manifest.skipped) couldn't be copied.", error: true)
@@ -444,6 +526,9 @@ struct BackupSettingsCard: View {
                 show("Backed up \(manifest.songs) songs, \(manifest.lyrics) lyric files and your stats.", error: false)
                 Haptic.success()
             }
+        } catch is CancellationError {
+            busy = nil
+            show("Backup canceled.", error: false)
         } catch {
             busy = nil
             show("Backup failed: \(error.localizedDescription)", error: true)

@@ -500,6 +500,12 @@ struct ArtworkView: View {
     @Environment(\.displayScale) private var scale
     @State private var img: UIImage?
     @State private var loadedURL: URL?
+    @State private var reload = 0
+
+    private struct LoadID: Equatable {
+        let url: URL?
+        let reload: Int
+    }
 
     var body: some View {
         let px = size * scale
@@ -518,12 +524,20 @@ struct ArtworkView: View {
         }
         .frame(width: size, height: size)
         .clipShape(.rect(cornerRadius: radius))
-        .task(id: url) {
+        .task(id: LoadID(url: url, reload: reload)) {
             guard let url, Artwork.cached(url, px: px) == nil else { return }
             let loaded = await Artwork.load(url, px: px)
             guard !Task.isCancelled else { return }
             img = loaded
             loadedURL = url
+        }
+        // A replaced file keeps its URL, so `.task(id:)` alone would keep showing the old cover. Forget posts the
+        // URLs it cleared; drop this row's copy and let the task decode the new art.
+        .onReceive(NotificationCenter.default.publisher(for: Artwork.cacheCleared)) { note in
+            guard let cleared = note.object as? Set<URL>, let url, cleared.contains(url) else { return }
+            img = nil
+            loadedURL = nil
+            reload &+= 1
         }
     }
 }
@@ -1035,9 +1049,10 @@ struct QueueList: View {
 
     var body: some View {
         let up = player.upcoming
+        // A plain VStack keeps the held row alive during auto-scroll, but VStack renders every child eagerly.
+        // Cap each section so a very long queue can't create hundreds of rows just to show the top of the list.
+        let next = Array(player.upNext.prefix(100))
         ScrollView {
-            // A plain VStack (Up Next is capped at 100 rows): a lazy one dropped the held row once auto-scroll carried
-            // it off screen, which cancelled the drag halfway and dropped the song in the wrong place.
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
                     QueuePill(systemImage: "shuffle", on: player.shuffle) {
@@ -1061,15 +1076,24 @@ struct QueueList: View {
                             .foregroundStyle(.white.opacity(0.7))
                     }
                     .padding(.leading, 24).padding(.trailing, 20).padding(.top, 14).padding(.bottom, 6)
-                    ForEach(Array(player.upNext.enumerated()), id: \.offset) { i, t in
-                        row(t, index: i, part: .next, count: player.upNext.count) { player.playFromQueue(t, at: i) }
+                    ForEach(Array(next.enumerated()), id: \.offset) { i, t in
+                        row(t, index: i, part: .next, count: next.count) { player.playFromQueue(t, at: i) }
+                    }
+                    if player.upNext.count > next.count {
+                        Text("…and \(player.upNext.count - next.count) more")
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .padding(.leading, 24)
+                            .padding(.top, 6)
                     }
                 }
 
-                QueueHeader(text: player.shuffle ? "Up Next · Shuffled" : "Up Next")
-                    .padding(.leading, 24).padding(.top, 14).padding(.bottom, 6)
-                ForEach(Array(up.enumerated()), id: \.offset) { i, t in
-                    row(t, index: i, part: .upcoming, count: up.count) { player.jump(to: t) }
+                if !up.isEmpty {
+                    QueueHeader(text: player.shuffle ? "Up Next · Shuffled" : "Up Next")
+                        .padding(.leading, 24).padding(.top, 14).padding(.bottom, 6)
+                    ForEach(Array(up.enumerated()), id: \.offset) { i, t in
+                        row(t, index: i, part: .upcoming, count: up.count) { player.jump(to: t) }
+                    }
                 }
             }
             .padding(.bottom, 12)
@@ -1118,13 +1142,16 @@ struct QueueList: View {
             } else {
                 song
             }
-            Image(systemName: "line.3.horizontal")
-                .font(.body)
-                .foregroundStyle(.white.opacity(0.45))
-                .frame(width: 44, height: Self.rowHeight)
-                .contentShape(.rect)
-                .gesture(handleDrag(part, i, count, t))
-                .accessibilityHidden(true)
+            // Repeat One's single "Up Next" row is the current song coming round again; there is no order to drag.
+            if part != .upcoming || player.repeatMode != .one {
+                Image(systemName: "line.3.horizontal")
+                    .font(.body)
+                    .foregroundStyle(.white.opacity(0.45))
+                    .frame(width: 44, height: Self.rowHeight)
+                    .contentShape(.rect)
+                    .gesture(handleDrag(part, i, count, t))
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.leading, 24)
         .padding(.trailing, 14)

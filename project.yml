@@ -7,12 +7,18 @@ targets:
   MusicPlayer:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources:
+      - path: Sources
+        excludes:
+          - "PrivacyInfo.xcprivacy"
+      - path: Sources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     scheme: {}
     info:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: Pulse
+        ITSAppUsesNonExemptEncryption: false
         # XcodeGen writes "1.0" / "1" here unless told: use the build settings below.
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
