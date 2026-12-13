@@ -792,6 +792,21 @@ struct NowPlayingView: View {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
+            // Fixed width, so switching between 1×, 1.25× and 2× never changes the title-row layout.
+            Menu {
+                speedChoices
+            } label: {
+                Text(PlaybackSpeed.label(player.playbackRate))
+                    .font(.caption.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(width: 58, height: 28)
+                    .background(.white.opacity(player.playbackRate == 1 ? 0.1 : 0.14), in: .capsule)
+            }
+            .menuOrder(.fixed)
+            .accessibilityLabel("Playback Speed")
+            .accessibilityValue(PlaybackSpeed.label(player.playbackRate))
             if player.sleepActive {
                 Button("Sleep Timer", systemImage: "moon.zzz.fill") { if !MenuGuard.swallowTap() { showSleep = true } }
                     .font(.subheadline)
@@ -867,8 +882,7 @@ struct NowPlayingView: View {
         .buttonStyle(PressStyle())
     }
 
-    /// Apple Music's row plus a speed control: Lyrics · AirPlay (with the speaker's name) · Speed · Queue.
-    /// Shuffle and repeat live in the queue.
+    /// Apple Music's row: Lyrics · AirPlay (with the speaker's name) · Queue. Shuffle and repeat live in the queue.
     private var bottomRow: some View {
         HStack(spacing: 0) {
             ToggleIcon(systemImage: pane == .lyrics ? "quote.bubble.fill" : "quote.bubble", on: pane == .lyrics) {
@@ -880,25 +894,6 @@ struct NowPlayingView: View {
                 .frame(maxWidth: .infinity)
             RouteButton()
                 .frame(maxWidth: .infinity)
-            Menu {
-                speedChoices
-            } label: {
-                VStack(spacing: 1) {
-                    Image(systemName: "speedometer")
-                        .font(.title3.weight(.semibold))
-                    Text(PlaybackSpeed.label(player.playbackRate))
-                        .font(.system(size: 9, weight: .bold))
-                        .monospacedDigit()
-                }
-                .foregroundStyle(.white.opacity(player.playbackRate == 1 ? 0.6 : 1))
-                .frame(width: 44, height: 44)
-                .background(.white.opacity(player.playbackRate == 1 ? 0 : 0.2), in: .circle)
-                .contentShape(.circle)
-            }
-            .menuOrder(.fixed)
-            .accessibilityLabel("Playback Speed")
-            .accessibilityValue(PlaybackSpeed.label(player.playbackRate))
-            .frame(maxWidth: .infinity)
             ToggleIcon(systemImage: "list.bullet", on: pane == .queue) {
                 if !MenuGuard.swallowTap() { setPane(.queue) }
             }
