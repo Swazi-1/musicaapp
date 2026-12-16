@@ -1229,8 +1229,18 @@ struct QueueList: View {
                 if !up.isEmpty {
                     QueueHeader(text: player.shuffle ? "Up Next · Shuffled" : "Up Next")
                         .padding(.leading, 24).padding(.top, 14).padding(.bottom, 6)
-                    ForEach(Array(up.enumerated()), id: \.offset) { i, t in
-                        row(t, index: i, part: .upcoming, count: up.count) { player.jump(to: t) }
+                    // Capped like Playing Next: Up Next is the whole rest of the list, and with a big library the
+                    // eager VStack built a row for every song each time the queue opened.
+                    let shown = Array(up.prefix(100))
+                    ForEach(Array(shown.enumerated()), id: \.offset) { i, t in
+                        row(t, index: i, part: .upcoming, count: shown.count) { player.jump(to: t) }
+                    }
+                    if up.count > shown.count {
+                        Text("…and \(up.count - shown.count) more")
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .padding(.leading, 24)
+                            .padding(.top, 6)
                     }
                 }
             }

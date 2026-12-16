@@ -353,7 +353,8 @@ enum LyricsStore {
         // Timed lyrics are worth a little length inaccuracy; a much closer plain-only match can still win.
         // Word-synced versions win over line-synced ones of about the same length.
         func score(_ r: Record) -> Double {
-            off(r) + (r.syncedLyrics?.isEmpty == false ? 0 : 2) - (r.hasWordSync == true ? 1 : 0)
+            // Only a near-exact length earns the bonus: a version seconds longer (another intro) drifts out of time.
+            off(r) + (r.syncedLyrics?.isEmpty == false ? 0 : 2) - (r.hasWordSync == true && off(r) <= 1.5 ? 1 : 0)
         }
         return usable.min { score($0) < score($1) }
     }
@@ -546,6 +547,8 @@ private struct KaraokeLine: View {
             TimelineView(.animation(paused: !player.isPlaying)) { _ in
                 flow(now: player.lyricsTime)
             }
+            // A jump while paused doesn't tick the paused timeline: redraw once so the words match the new spot.
+            .id(player.seekCount)
         } else {
             flow(now: nil)
         }

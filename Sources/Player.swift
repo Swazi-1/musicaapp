@@ -484,7 +484,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// How long sound takes from the app to your ears: tiny on the speaker, ~0.15–0.3 s over Bluetooth.
     @ObservationIgnored private(set) var outputLatency = AVAudioSession.sharedInstance().outputLatency
     /// The position you're actually hearing. Lyrics follow this, so they don't run ahead on Bluetooth speakers.
-    var lyricsTime: TimeInterval { max(0, time - outputLatency) }
+    /// Right after a jump (a tapped lyric line, the scrub bar) the delay would light the line before the one you
+    /// picked for a moment: never show earlier than where you jumped to.
+    var lyricsTime: TimeInterval { max(0, time - outputLatency, min(lyricsFloor, time)) }
+    @ObservationIgnored private var lyricsFloor: TimeInterval = 0
     var duration: TimeInterval { audio?.duration ?? 0 }
     var sleepActive: Bool { sleepEnd != nil || sleepAfterSong }
     var sleepStatus: String? {
@@ -1153,6 +1156,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         audio = a
         current = t
+        lyricsFloor = ready == nil ? position : 0
         isPlaying = a.isPlaying
         playingSince = a.isPlaying ? .now : nil
         if a.isPlaying { startPositionSaving() } else { positionTask?.cancel() }
@@ -1539,6 +1543,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         if wasPlaying { a.pause() }
         a.currentTime = target
         if wasPlaying { a.play() }
+        lyricsFloor = target
         seekCount &+= 1
         seekID &+= 1
         planGapless()
