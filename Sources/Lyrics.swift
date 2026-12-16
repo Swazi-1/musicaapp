@@ -610,12 +610,16 @@ private struct WordFlow: Layout {
     /// Whether a space follows word i (parts of one word, like "Ba" "by", sit together).
     let gaps: [Bool]
 
+    // Measured and placed at the same width: the full width offered. Reporting only the widest row made the line
+    // get placed narrower than it was measured, so words wrapped onto an extra row that spilled over the line above.
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        arrange(proposal.width ?? .infinity, subviews).size
+        let width = proposal.width ?? .infinity
+        let size = arrange(width, subviews).size
+        return CGSize(width: width.isFinite ? width : size.width, height: size.height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let spots = arrange(bounds.width, subviews).spots
+        let spots = arrange(proposal.width ?? bounds.width, subviews).spots
         for (i, p) in spots.enumerated() {
             subviews[i].place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: .unspecified)
         }
@@ -638,7 +642,7 @@ private struct WordFlow: Layout {
             if gaps[safe: i] ?? true { x += space }
             rowHeight = max(rowHeight, s.height)
         }
-        return (spots, CGSize(width: min(widest, width), height: y + rowHeight))
+        return (spots, CGSize(width: widest, height: y + rowHeight))
     }
 }
 
