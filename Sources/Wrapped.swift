@@ -462,16 +462,20 @@ private struct WrapBackground: View {
     var body: some View {
         let (a, b, c) = (colors[0], colors[1], colors[2])
         TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in
-            let t = ctx.date.timeIntervalSinceReferenceDate
-            func w(_ s: Double, _ p: Double, _ amp: Double = 0.16) -> Float { Float(sin(t * s + p) * amp) }
-            MeshGradient(width: 3, height: 3, points: [
-                [0, 0], [0.5 + w(0.5, 0), 0], [1, 0],
-                [0, 0.5 + w(0.4, 1)], [0.5 + w(0.33, 2, 0.22), 0.5 + w(0.45, 3, 0.22)], [1, 0.5 + w(0.55, 4)],
-                [0, 1], [0.5 + w(0.38, 5), 1], [1, 1],
-            ], colors: [a, b, a, b, c, b, a, b, c], smoothsColors: true)
+            MeshGradient(width: 3, height: 3, points: Self.points(ctx.date.timeIntervalSinceReferenceDate),
+                         colors: [a, b, a, b, c, b, a, b, c], smoothsColors: true)
         }
         .animation(.smooth(duration: 0.8), value: colors)
         .overlay(Color.black.opacity(0.15))
+    }
+
+    private static func points(_ t: TimeInterval) -> [SIMD2<Float>] {
+        func w(_ s: Double, _ p: Double, _ amp: Double = 0.16) -> Float { Float(sin(t * s + p) * amp) }
+        return [
+            [0, 0], [0.5 + w(0.5, 0), 0], [1, 0],
+            [0, 0.5 + w(0.4, 1)], [0.5 + w(0.33, 2, 0.22), 0.5 + w(0.45, 3, 0.22)], [1, 0.5 + w(0.55, 4)],
+            [0, 1], [0.5 + w(0.38, 5), 1], [1, 1],
+        ]
     }
 }
 
