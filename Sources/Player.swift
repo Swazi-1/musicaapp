@@ -27,7 +27,7 @@ enum SortMode: String, CaseIterable, Identifiable {
 }
 
 /// Lifetime listening, saved on the phone. Songs are keyed by file name so they survive reloads.
-struct ListenStats: Codable {
+struct ListenStats: Codable, Sendable {
     var since = Date.now
     var seconds: Double = 0
     var plays = 0
@@ -206,12 +206,14 @@ enum Artwork {
         return .some(img)
     }
 
+    /// Every size the app shows small covers at (points × 2x/3x screens), biggest first. Checking these few files
+    /// replaces listing the whole covers folder (thousands of files) on every song change.
+    private static let smallSizes: [Int] = Array(Set([150, 152, 64, 48, 44, 40, 32].flatMap { [$0 * 2, $0 * 3] }
+        .filter { CGFloat($0) <= diskMaxPx })).sorted(by: >)
+
     /// The biggest small copy saved on disk for this song (list rows, mini player), or nil if there's none or it has no art.
     static func anySmall(_ url: URL) -> UIImage? {
-        let p = diskPrefix(url) + "-"
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: diskDir.path)) ?? []
-        let sizes = names.filter { $0.hasPrefix(p) }.compactMap { Int($0.dropFirst(p.count)) }
-        for px in sizes.sorted(by: >) {
+        for px in smallSizes {
             if let hit = cached(url, px: CGFloat(px)), let img = hit { return img }
         }
         return nil
@@ -574,7 +576,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             let favoriteCount = favorites.count
             favorites.subtract(names)
             if favorites.count != favoriteCount { saveFavorites() }
-            stats.save()
+            saveStats()
             if let t = pendingDelete, names.contains(t.url.lastPathComponent) { pendingDelete = nil }
             if let t = infoTrack, names.contains(t.url.lastPathComponent) { infoTrack = nil }
         }
@@ -918,7 +920,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         if favorites.remove(t.url.lastPathComponent) != nil { saveFavorites() }
         // Its own plays and times go too, so a later song with the same file name starts from zero.
         stats.forgetSong(t.url.lastPathComponent)
-        stats.save()
+        saveStats()
         LyricsStore.forget(t.url.lastPathComponent)
         pruneLists()
         // Like skipping: the queue or the list carries on (paused if it was paused) instead of everything stopping.
@@ -1374,10 +1376,17 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                     stats.songPlays[song, default: 0] += 1
                 }
                 listenedThisSong += d
-                stats.save()
+                saveStats()
             }
         }
         playingSince = (audio?.isPlaying ?? false) ? now : nil
+    }
+
+    /// Encodes and writes the stats off the main thread (a big library makes this JSON large), on the same serial queue
+    /// as queue.json, so saves land in order and saveState's flush also waits for the last one.
+    private func saveStats() {
+        let s = stats
+        queueSaver.async { s.save() }
     }
 
     func importStats(_ s: ListenStats, merge: Bool) {
@@ -1392,12 +1401,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             UserDefaults.standard.removeObject(forKey: "listenedSeconds")
             UserDefaults.standard.removeObject(forKey: "listenedSong")
         }
-        stats.save()
+        saveStats()
     }
 
     func resetStats() {
         stats = ListenStats()
-        stats.save()
+        saveStats()
         listenedThisSong = 0
         resumedListening = nil
         UserDefaults.standard.removeObject(forKey: "listenedSeconds")

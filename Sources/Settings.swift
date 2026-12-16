@@ -726,7 +726,7 @@ private struct FavoriteSongRow: View {
 private struct AboutFooter: View {
     var body: some View {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "2.4.1"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "2.4.2"
         VStack(spacing: 8) {
             Image("AppLogo")
                 .resizable()
