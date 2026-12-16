@@ -485,6 +485,24 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             await reload()
             restore()
         }
+        // Songs added by earlier versions may still be locked away while the phone is locked (see keepReadableWhenLocked).
+        let d = dir
+        Task.detached(priority: .utility) { Self.keepReadableWhenLocked([d] + (Self.audioFiles(in: d) ?? [])) }
+    }
+
+    /// Songs must stay readable with the screen off. A file that arrives by AirDrop or "Open with" carries iOS's strictest
+    /// protection ("complete"): about 10 seconds after the phone locks it can't be read anymore. The song that was playing
+    /// then hit a read error and skipped, and the next song (or the gapless one opened ahead) wouldn't open, so Pulse jumped
+    /// to some other song. That's the "phone off in the bus, and it changes song" bug. Every song (and the folder, so new
+    /// files inherit it) gets the normal app protection: readable once the phone has been unlocked after a restart.
+    nonisolated static func keepReadableWhenLocked(_ urls: [URL]) {
+        let fm = FileManager.default
+        let wanted = FileProtectionType.completeUntilFirstUserAuthentication
+        for u in urls {
+            let now = (try? fm.attributesOfItem(atPath: u.path))?[.protectionKey] as? FileProtectionType
+            guard now != wanted, now != FileProtectionType.none else { continue }
+            try? fm.setAttributes([.protectionKey: wanted], ofItemAtPath: u.path)
+        }
     }
 
     // MARK: Library
@@ -864,10 +882,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                     // this song jump to the top of Recently Added.
                     let added = (try? dest.resourceValues(forKeys: [.creationDateKey]).creationDate)
                     _ = try fm.replaceItemAt(dest, withItemAt: tmp)
+                    keepReadableWhenLocked([dest])
                     if let added { try? fm.setAttributes([.creationDate: added], ofItemAtPath: dest.path) }
                     replaced.append(dest.lastPathComponent)
                 } else {
                     try fm.moveItem(at: tmp, to: dest)
+                    keepReadableWhenLocked([dest])
                     // A copy keeps the original file's creation date: stamp it as added now, for Recently Added.
                     try? fm.setAttributes([.creationDate: Date.now], ofItemAtPath: dest.path)
                 }
