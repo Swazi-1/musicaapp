@@ -298,7 +298,8 @@ enum Artwork {
             var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
             UIColor(red: CGFloat(px[i]) / 255, green: CGFloat(px[i + 1]) / 255, blue: CGFloat(px[i + 2]) / 255, alpha: 1)
                 .getHue(&h, saturation: &s, brightness: &v, alpha: nil)
-            return Color(hue: h, saturation: min(s * 1.1, 0.7), brightness: min(max(v, 0.18), 0.5))
+            // Pushed a bit livelier than the cover's average (3×3 blends wash colors out), still dark enough for white text.
+            return Color(hue: h, saturation: min(s * 1.5, 0.85), brightness: min(max(v * 1.1, 0.22), 0.58))
         }
     }
 

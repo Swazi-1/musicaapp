@@ -415,7 +415,7 @@ private struct Trophy: Identifiable {
                icon: "bolt.fill", colors: [.purple, .indigo]),
         Trophy(hours: 10_000, title: "Living Legend",
                note: "Ten thousand hours. Music is your second language.",
-               icon: "crown.fill", colors: [.iconTop, .iconBottom]),
+               icon: "crown.fill", colors: [.yellow, .orange]),
     ]
 }
 

@@ -49,6 +49,8 @@ struct SettingsView: View {
 
                     SettingsGroup("Look and Feel") {
                         SettingsCard {
+                            AccentPicker()
+                            CardDivider()
                             PlayerLookPicker(coverColor: $coverColor,
                                              sample: player.current == nil ? Self.samplePurple : player.background)
                             CardDivider()
@@ -408,6 +410,43 @@ private struct CrossfadeDiagram: View {
 // MARK: - Player color
 
 /// Two mini players side by side: pick the look by tapping it.
+/// Settings → Look and Feel → Accent Color: a row of color dots, the picked one ringed.
+private struct AccentPicker: View {
+    var body: some View {
+        let theme = Theme.shared
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                IconTile(systemImage: "swatchpalette.fill", colors: [.iconTop, .iconBottom])
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Accent Color")
+                    Text(theme.accent.name).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 0) {
+                ForEach(Accent.allCases) { a in
+                    let (top, bottom) = a.gradient
+                    Button {
+                        Haptic.select()
+                        withAnimation(.snappy) { theme.accent = a }
+                    } label: {
+                        Circle()
+                            .fill(LinearGradient(colors: [top, bottom], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .frame(width: 34, height: 34)
+                            .padding(4)
+                            .overlay { Circle().strokeBorder(Color.primary, lineWidth: theme.accent == a ? 2.5 : 0) }
+                            .frame(maxWidth: .infinity)
+                            .contentShape(.circle)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(a.name)
+                    .accessibilityAddTraits(theme.accent == a ? .isSelected : [])
+                }
+            }
+        }
+        .padding(.vertical, 12)
+    }
+}
+
 private struct PlayerLookPicker: View {
     @Binding var coverColor: Bool
     let sample: Color
@@ -726,7 +765,7 @@ private struct FavoriteSongRow: View {
 private struct AboutFooter: View {
     var body: some View {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "2.4.2"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "2.5.0"
         VStack(spacing: 8) {
             Image("AppLogo")
                 .resizable()
@@ -936,8 +975,8 @@ private struct ImportReview: View {
                 Button("Add", action: add)
                     .buttonStyle(.borderedProminent)
                     .tint(.pulse)
-                    // The accent is white in Dark Mode: the label takes the background color so it stays readable.
-                    .foregroundStyle(Color(.systemBackground))
+                    // Graphite is white in Dark Mode: the label then takes the background color so it stays readable.
+                    .foregroundStyle(Theme.shared.accent == .mono ? Color(.systemBackground) : .white)
             }
         }
         .padding(16)

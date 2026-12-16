@@ -6,21 +6,53 @@ import SwiftUI
 import UIKit.UIGestureRecognizerSubclass
 import UniformTypeIdentifiers
 
+/// The app's accent, picked in Settings → Look and Feel. Observable, so every view using `Color.pulse` or the
+/// icon gradient redraws the moment it changes (no restart, no closed sheets).
+enum Accent: String, CaseIterable, Identifiable {
+    case pink, orange, green, blue, purple, mono
+    var id: Self { self }
+    var name: String { self == .mono ? "Graphite" : rawValue.capitalized }
+
+    /// Top and bottom of its gradient; the accent itself is the middle.
+    var gradient: (Color, Color) {
+        func c(_ r: Double, _ g: Double, _ b: Double) -> Color { Color(red: r / 255, green: g / 255, blue: b / 255) }
+        return switch self {
+        case .pink: (c(255, 94, 138), c(224, 36, 94))
+        case .orange: (c(255, 176, 32), c(255, 106, 0))
+        case .green: (c(52, 211, 120), c(20, 158, 90))
+        case .blue: (c(64, 156, 255), c(10, 96, 223))
+        case .purple: (c(196, 110, 255), c(124, 58, 237))
+        case .mono: (c(99, 99, 102), c(44, 44, 46))
+        }
+    }
+
+    var color: Color {
+        guard self == .mono else { return gradient.0.mix(with: gradient.1, by: 0.5) }
+        // Graphite: near-black in Light Mode, white in Dark Mode.
+        return Color(UIColor { $0.userInterfaceStyle == .dark ? .white : UIColor(red: 28 / 255, green: 28 / 255, blue: 30 / 255, alpha: 1) })
+    }
+}
+
+@Observable final class Theme {
+    nonisolated(unsafe) static let shared = Theme()
+    var accent = Accent(rawValue: UserDefaults.standard.string(forKey: "accent") ?? "") ?? .pink {
+        didSet { UserDefaults.standard.set(accent.rawValue, forKey: "accent") }
+    }
+}
+
 extension Color {
-    /// Monochrome like the app icon (a white "p" on graphite): near-black in Light Mode, white in Dark Mode.
-    static let pulse = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? .white
-        : UIColor(red: 28 / 255, green: 28 / 255, blue: 30 / 255, alpha: 1) })
-    /// The app icon's graphite gradient, for songs without a cover, charts and tiles (white symbols read on it in both modes).
-    static let iconTop = Color(red: 99 / 255, green: 99 / 255, blue: 102 / 255)
-    static let iconBottom = Color(red: 44 / 255, green: 44 / 255, blue: 46 / 255)
+    /// The picked accent (buttons, highlights, the + button).
+    static var pulse: Color { Theme.shared.accent.color }
+    /// The accent's gradient, for songs without a cover, charts, cards and tiles (white symbols read on all of them).
+    static var iconTop: Color { Theme.shared.accent.gradient.0 }
+    static var iconBottom: Color { Theme.shared.accent.gradient.1 }
 }
 
 @main
 struct MusicPlayerApp: App {
     @State private var player = Player()
     var body: some Scene {
-        WindowGroup { RootView().environment(player).tint(.pulse) }
+        WindowGroup { RootView().environment(player) }
     }
 }
 
@@ -77,6 +109,8 @@ struct RootView: View {
             }
             // "Open with" from Files, AirDrop or the share sheet.
             .onOpenURL { url in Task { await player.importFiles([url]) } }
+            // Read here (not in the App), so picking another accent recolors everything at once.
+            .tint(Color.pulse)
             .onChange(of: phase) { _, p in
                 // Pick up songs that arrived while away (an "Open with" that was still copying).
                 if p == .active { Task { await player.reload() } }
@@ -892,7 +926,7 @@ struct LivingBackground: View {
         }
         .animation(.easeInOut(duration: 0.9), value: player.palette)
         // Darker towards the controls, so white text and the bars stay readable on any cover.
-        .overlay(LinearGradient(colors: [.black.opacity(0.1), .black.opacity(0.5)], startPoint: .top, endPoint: .bottom))
+        .overlay(LinearGradient(colors: [.clear, .black.opacity(0.4)], startPoint: .top, endPoint: .bottom))
     }
 
     /// Corners stay put, the edge points slide along their side and the middle one wanders: slow, never repeating quickly.
