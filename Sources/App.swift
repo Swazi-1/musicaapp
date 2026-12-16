@@ -62,9 +62,11 @@ struct RootView: View {
     @Environment(Player.self) private var player
     @Environment(\.scenePhase) private var phase
     @State private var showNow = false
+    /// The mini player steps aside while the keyboard is up (searching), so it doesn't squeeze in above it.
+    @State private var keyboard = false
 
     var body: some View {
-        let playing = player.current != nil
+        let playing = player.current != nil && !keyboard
         NavigationStack {
             LibraryView()
                 .environment(\.fullPlayerOpen, showNow)
@@ -109,6 +111,12 @@ struct RootView: View {
             }
             // "Open with" from Files, AirDrop or the share sheet.
             .onOpenURL { url in Task { await player.importFiles([url]) } }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                withAnimation(.smooth(duration: 0.25)) { keyboard = true }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                withAnimation(.smooth(duration: 0.25)) { keyboard = false }
+            }
             // Read here (not in the App), so picking another accent recolors everything at once.
             .tint(Color.pulse)
             .onChange(of: phase) { _, p in
@@ -231,6 +239,8 @@ struct LibraryView: View {
         let list = songs
         SongList(tracks: list, empty: emptyKind)
             .navigationTitle("Songs")
+            // Small title in the bar, between ⚙ and the buttons: more room for search and songs.
+            .navigationBarTitleDisplayMode(.inline)
             .navigationSubtitle(list.isEmpty ? "" : list.count == 1 ? "1 song" : "\(list.count) songs")
             // Pull down to show it, like Mail and Settings.
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Songs, artists")

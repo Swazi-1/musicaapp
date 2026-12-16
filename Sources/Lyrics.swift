@@ -398,7 +398,6 @@ struct LyricsView: View {
                             .lineSpacing(6)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
-                        credit(lyrics)
                     }
                     .padding(.horizontal, 28)
                     .padding(.vertical, 24)
@@ -422,7 +421,6 @@ struct LyricsView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(l.lines) { line in row(line, line.id + 1 < l.lines.count ? l.lines[line.id + 1].time : .infinity, proxy) }
-                    credit(l)
                 }
                 .padding(.horizontal, 28)
                 .padding(.top, 20)
@@ -482,15 +480,6 @@ struct LyricsView: View {
         }
         .accessibilityAddTraits(.isButton)
         .accessibilityHint("Plays from this line")
-    }
-
-    @ViewBuilder private func credit(_ l: Lyrics) -> some View {
-        if l.online {
-            Text("Lyrics from LRCLIB")
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.4))
-                .padding(.top, 28)
-        }
     }
 
     private var fade: some View {

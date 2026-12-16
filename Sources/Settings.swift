@@ -18,12 +18,6 @@ struct SettingsView: View {
     @AppStorage("haptics") private var haptics = true
     @AppStorage("coverColor") private var coverColor = true
     @AppStorage("livingBackground") private var living = true
-    @State private var exporting = false
-    @State private var exportDoc: StatsDocument?
-    @State private var importing = false
-    @State private var readingImport = false
-    @State private var pendingImport: ListenStats?
-    @State private var importFailed = false
     @State private var storage: Int64?
     @State private var librarySheet: LibrarySheet?
 
@@ -53,81 +47,36 @@ struct SettingsView: View {
                             CardDivider()
                             PlayerLookPicker(coverColor: $coverColor,
                                              sample: player.current == nil ? Self.samplePurple : player.background)
-                            CardDivider()
-                            SettingsToggle(icon: "sparkles", colors: [.purple, .pink], title: "Living Background",
-                                           subtitle: "The cover's colors slowly move behind the player", isOn: $living)
-                                .disabled(!coverColor)
-                                .opacity(coverColor ? 1 : 0.5)
+                            // Only From Cover has cover colors to move, so the switch only shows then.
+                            if coverColor {
+                                CardDivider()
+                                SettingsToggle(icon: "sparkles", colors: [.purple, .pink], title: "Living Background",
+                                               subtitle: "The cover's colors slowly move behind the player", isOn: $living)
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
                             CardDivider()
                             SettingsToggle(icon: "hand.tap.fill", colors: [.teal, .blue], title: "Haptics",
                                            subtitle: "Little taps on buttons and swipes", isOn: $haptics)
                         }
                     }
 
-                    SettingsGroup("Backup", footer: "Export saves your listening stats as a file (Files, iCloud Drive, AirDrop). Import brings them back, on this iPhone or a new one.") {
-                        HStack(spacing: 12) {
-                            Button {
-                                player.logListening()
-                                exportDoc = StatsDocument(data: player.stats.exported())
-                                exporting = true
-                            } label: {
-                                ActionTile(icon: "square.and.arrow.up", title: "Export Stats", subtitle: "Save a backup file")
-                            }
-                            .buttonStyle(CardPressStyle())
-                            .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .json,
-                                          defaultFilename: "Aura Listening Stats \(Date.now.formatted(.iso8601.year().month().day())).json") { r in
-                                if case .success = r { Haptic.success() }
-                            }
-
-                            Button { importing = true } label: {
-                                ActionTile(icon: "square.and.arrow.down", title: "Import Stats", subtitle: "Add to or replace yours")
-                            }
-                            .buttonStyle(CardPressStyle())
-                            .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .plainText]) { r in
-                                guard case .success(let url) = r else { return }
-                                Task { @MainActor in
-                                    pendingImport = nil
-                                    importFailed = false
-                                    readingImport = true
-                                    // The file can be in iCloud: read and parse it off the main thread.
-                                    let parsed = await Task.detached(priority: .userInitiated) { () async -> ListenStats? in
-                                        let ok = url.startAccessingSecurityScopedResource()
-                                        defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                                        guard let data = try? Data(contentsOf: url) else { return nil }
-                                        return ListenStats.imported(from: data)
-                                    }.value
-                                    readingImport = false
-                                    if let parsed { pendingImport = parsed } else { importFailed = true }
+                    SettingsGroup("Backup") {
+                        NavigationLink { BackupView() } label: {
+                            HStack(spacing: 14) {
+                                IconTile(systemImage: "archivebox.fill", colors: [.orange, .yellow])
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Listening Stats Backup").foregroundStyle(.primary)
+                                    Text("Export or import your stats").font(.footnote).foregroundStyle(.secondary)
                                 }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
                             }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 14)
+                            .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+                            .contentShape(.rect)
                         }
-
-                        // The review stays right under the two buttons, so it can't be lost while the file picker closes.
-                        if readingImport {
-                            HStack(spacing: 12) {
-                                ProgressView()
-                                Text("Reading file…").font(.footnote).foregroundStyle(.secondary)
-                            }
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 6)
-                        } else if let pending = pendingImport {
-                            ImportReview(stats: pending) {
-                                player.importStats(pending, merge: true)
-                                pendingImport = nil
-                                Haptic.success()
-                            } replace: {
-                                player.importStats(pending, merge: false)
-                                pendingImport = nil
-                                Haptic.success()
-                            } cancel: {
-                                pendingImport = nil
-                            }
-                        } else if importFailed {
-                            Label("That file isn't a listening stats export.", systemImage: "exclamationmark.triangle.fill")
-                                .font(.footnote)
-                                .foregroundStyle(.red)
-                                .padding(.horizontal, 4)
-                        }
+                        .buttonStyle(CardPressStyle())
                     }
 
                     SettingsGroup("Library") {
@@ -161,6 +110,7 @@ struct SettingsView: View {
                 .padding(.horizontal, 18)
                 .padding(.top, 6)
                 .padding(.bottom, 30)
+                .animation(.smooth, value: coverColor)
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("Settings")
@@ -188,6 +138,98 @@ struct SettingsView: View {
         // A new crossfade length counts for the song that's playing too, not only from the next one.
         .onChange(of: crossfade) { Haptic.select(); player.refreshPlan() }
         .onChange(of: coverColor) { Haptic.select() }
+    }
+}
+
+// MARK: - Backup
+
+/// Settings → Backup: its own page for saving and bringing back listening stats.
+private struct BackupView: View {
+    @Environment(Player.self) private var player
+    @State private var exporting = false
+    @State private var exportDoc: StatsDocument?
+    @State private var importing = false
+    @State private var readingImport = false
+    @State private var pendingImport: ListenStats?
+    @State private var importFailed = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                SettingsGroup("Listening Stats", footer: "Export saves your listening stats as a file (Files, iCloud Drive, AirDrop). Import brings them back, on this iPhone or a new one.") {
+                HStack(spacing: 12) {
+                    Button {
+                        player.logListening()
+                        exportDoc = StatsDocument(data: player.stats.exported())
+                        exporting = true
+                    } label: {
+                        ActionTile(icon: "square.and.arrow.up", title: "Export Stats", subtitle: "Save a backup file")
+                    }
+                    .buttonStyle(CardPressStyle())
+                    .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .json,
+                                  defaultFilename: "Aura Listening Stats \(Date.now.formatted(.iso8601.year().month().day())).json") { r in
+                        if case .success = r { Haptic.success() }
+                    }
+
+                    Button { importing = true } label: {
+                        ActionTile(icon: "square.and.arrow.down", title: "Import Stats", subtitle: "Add to or replace yours")
+                    }
+                    .buttonStyle(CardPressStyle())
+                    .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .plainText]) { r in
+                        guard case .success(let url) = r else { return }
+                        Task { @MainActor in
+                            pendingImport = nil
+                            importFailed = false
+                            readingImport = true
+                            // The file can be in iCloud: read and parse it off the main thread.
+                            let parsed = await Task.detached(priority: .userInitiated) { () async -> ListenStats? in
+                                let ok = url.startAccessingSecurityScopedResource()
+                                defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                                guard let data = try? Data(contentsOf: url) else { return nil }
+                                return ListenStats.imported(from: data)
+                            }.value
+                            readingImport = false
+                            if let parsed { pendingImport = parsed } else { importFailed = true }
+                        }
+                    }
+                }
+
+                // The review stays right under the two buttons, so it can't be lost while the file picker closes.
+                if readingImport {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text("Reading file…").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 6)
+                } else if let pending = pendingImport {
+                    ImportReview(stats: pending) {
+                        player.importStats(pending, merge: true)
+                        pendingImport = nil
+                        Haptic.success()
+                    } replace: {
+                        player.importStats(pending, merge: false)
+                        pendingImport = nil
+                        Haptic.success()
+                    } cancel: {
+                        pendingImport = nil
+                    }
+                } else if importFailed {
+                    Label("That file isn't a listening stats export.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .padding(.horizontal, 4)
+                }
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 6)
+            .padding(.bottom, 30)
+            .animation(.smooth, value: pendingImport == nil)
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("Backup")
+        .onAppear { player.logListening() }
     }
 }
 
@@ -378,6 +420,9 @@ private struct CrossfadeControl: View {
 /// Two songs on a timeline: the end of the first fades out over the start of the second by the crossfade length.
 private struct CrossfadeDiagram: View {
     let seconds: Double
+    /// Graphite's grays vanish on the dark card: then the bars use the text color (white in Dark Mode) instead.
+    private var outgoing: Color { Theme.shared.accent == .mono ? Color.primary.opacity(0.5) : .iconBottom }
+    private var incoming: Color { Theme.shared.accent == .mono ? Color.primary : .iconTop }
 
     var body: some View {
         GeometryReader { g in
@@ -388,15 +433,15 @@ private struct CrossfadeDiagram: View {
             let fade = min(overlap / bar, 1)
             ZStack(alignment: .topLeading) {
                 Capsule()
-                    .fill(LinearGradient(stops: [.init(color: .iconBottom, location: 0),
-                                                 .init(color: .iconBottom, location: 1 - fade),
-                                                 .init(color: .iconBottom.opacity(0.12), location: 1)],
+                    .fill(LinearGradient(stops: [.init(color: outgoing, location: 0),
+                                                 .init(color: outgoing, location: 1 - fade),
+                                                 .init(color: outgoing.opacity(0.12), location: 1)],
                                          startPoint: .leading, endPoint: .trailing))
                     .frame(width: bar, height: 14)
                 Capsule()
-                    .fill(LinearGradient(stops: [.init(color: .iconTop.opacity(0.12), location: 0),
-                                                 .init(color: .iconTop, location: fade),
-                                                 .init(color: .iconTop, location: 1)],
+                    .fill(LinearGradient(stops: [.init(color: incoming.opacity(0.12), location: 0),
+                                                 .init(color: incoming, location: fade),
+                                                 .init(color: incoming, location: 1)],
                                          startPoint: .leading, endPoint: .trailing))
                     .frame(width: bar, height: 14)
                     .offset(x: bar - overlap + gap, y: 20)
@@ -765,7 +810,7 @@ private struct FavoriteSongRow: View {
 private struct AboutFooter: View {
     var body: some View {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "3.0.1"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "3.0.2"
         VStack(spacing: 8) {
             Image("AppLogo")
                 .resizable()

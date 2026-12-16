@@ -146,7 +146,8 @@ struct WrappedView: View {
                 .ignoresSafeArea()
 
             pageView(current, data)
-                .id("\(period.id)-\(page)")
+                // Only a page change swaps the page; a new period just fades its numbers over (no flicker).
+                .id(page)
                 .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.94)),
                                         removal: .opacity))
                 .padding(.horizontal, 28)
@@ -312,6 +313,7 @@ struct WrappedView: View {
             Text(d.seconds >= 60 ? "Let's look back at \(d.period == .allTime ? "everything you've played" : d.period.title)."
                                  : "Not much to show for \(d.period.title) yet. Play some music and come back.")
                 .font(.title3.weight(.medium)).opacity(0.85)
+                .contentTransition(.opacity)
             Spacer()
             Text("Tap to continue").font(.footnote.weight(.semibold)).opacity(0.6)
         }
