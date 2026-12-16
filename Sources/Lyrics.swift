@@ -45,7 +45,8 @@ struct Lyrics: Sendable {
             }
             lines.append(LyricLine(id: lines.count, time: p.time, text: p.text, words: p.words, wordsEnd: p.end))
         }
-        self.key = key + (online ? "|s" : "|e")
+        // "w": a karaoke version replacing line-timed lyrics resets the view like a new song.
+        self.key = key + (online ? "|s" : "|e") + (lines.contains { $0.words != nil } ? "w" : "")
         self.lines = lines
         text = nil
         self.online = online
@@ -161,6 +162,8 @@ enum LyricsStore {
         var plain: String?
         var instrumental = false
         var checked = Date.now
+        /// 1 = asked since word timing (karaoke) is read from LRCLIB. Older saves (nil) are asked once more.
+        var v: Int? = 1
     }
 
     private struct Record: Decodable {
@@ -168,6 +171,9 @@ enum LyricsStore {
         let instrumental: Bool?
         let plainLyrics: String?
         let syncedLyrics: String?
+        /// LRCLIB's full lyrics file (YAML): the only place word timing lives. `syncedLyrics` is line timing only.
+        let lyricsfile: String?
+        let hasWordSync: Bool?
     }
 
     private static let dir: URL = {
@@ -218,12 +224,104 @@ enum LyricsStore {
             guard let found = await search(q) else { continue }
             asked = true
             if let r = best(found, duration) {
-                return Saved(synced: r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 },
+                // Word timing when there is some (turned into LRC with word stamps), else the usual line timing.
+                let words = r.lyricsfile.flatMap(wordLRC)
+                return Saved(synced: words ?? r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 },
                              plain: r.plainLyrics.flatMap { $0.isEmpty ? nil : $0 },
                              instrumental: r.instrumental ?? false)
             }
         }
         return asked && !Task.isCancelled ? Saved() : nil
+    }
+
+    /// LRCLIB's Lyricsfile (YAML) → LRC with word stamps ("[00:12.00]<00:12.00>Hello <00:12.40>world<00:13.10>"),
+    /// or nil when it has no word timing. A small reader for exactly this file's shape: `lines`, each with
+    /// `text`/`start_ms`/`end_ms` and an optional `words` list of `text`/`start_ms`/`end_ms` (lists indented or not).
+    static func wordLRC(_ yaml: String) -> String? {
+        struct Word { var text = "", start: Int?, end: Int? }
+        struct Line { var text = "", start: Int?, end: Int?, words: [Word] = [] }
+        func scalar(_ v: Substring) -> String {
+            let t = v.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("\""), let s = try? JSONDecoder().decode(String.self, from: Data(t.utf8)) { return s }
+            if t.count >= 2, t.hasPrefix("'"), t.hasSuffix("'") {
+                return String(t.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
+            }
+            return t
+        }
+        var lines: [Line] = []
+        var inLines = false, inWords = false
+        var lineIndent = -1, wordsIndent = -1
+        for raw in yaml.split(whereSeparator: \.isNewline) {
+            let indent = raw.prefix { $0 == " " }.count
+            var body = raw.dropFirst(indent)
+            guard !body.isEmpty, body.first != "#" else { continue }
+            if !inLines {
+                if indent == 0, body.hasPrefix("lines:") { inLines = true }
+                continue
+            }
+            var keyIndent = indent
+            let item = body.hasPrefix("- ") || body == "-"
+            if item {
+                body = body.dropFirst(min(2, body.count))
+                keyIndent = indent + 2
+                if inWords, indent >= wordsIndent, indent != lineIndent, !lines.isEmpty {
+                    lines[lines.count - 1].words.append(Word())
+                } else if lineIndent < 0 || indent == lineIndent {
+                    lineIndent = indent
+                    lines.append(Line())
+                    inWords = false
+                    wordsIndent = -1
+                }
+            } else if indent == 0 {
+                break // the next top-level key (plain:, metadata:): lines are done
+            }
+            guard !lines.isEmpty, !body.isEmpty else { continue }
+            let key: Substring, value: Substring
+            if let r = body.firstRange(of: ": ") { key = body[..<r.lowerBound]; value = body[r.upperBound...] }
+            else if body.hasSuffix(":") { key = body.dropLast(); value = "" }
+            else { continue }
+            let n = lines.count - 1
+            if inWords, keyIndent > wordsIndent, !lines[n].words.isEmpty {
+                let w = lines[n].words.count - 1
+                switch key {
+                case "text": lines[n].words[w].text = scalar(value)
+                case "start_ms": lines[n].words[w].start = Int(scalar(value))
+                case "end_ms": lines[n].words[w].end = Int(scalar(value))
+                default: break
+                }
+            } else {
+                inWords = false
+                switch key {
+                case "words": inWords = true; wordsIndent = keyIndent
+                case "text": lines[n].text = scalar(value)
+                case "start_ms": lines[n].start = Int(scalar(value))
+                case "end_ms": lines[n].end = Int(scalar(value))
+                default: break
+                }
+            }
+        }
+        func stamp(_ ms: Int) -> String {
+            let m = ms / 60000, s = Double(ms % 60000) / 1000
+            return String(format: "%02d:%05.2f", m, s)
+        }
+        var out: [String] = []
+        var timedWords = false
+        for l in lines {
+            guard let start = l.start ?? l.words.first?.start else { continue }
+            var row = "[\(stamp(start))]"
+            if l.words.contains(where: { $0.start != nil }) {
+                timedWords = true
+                for w in l.words {
+                    if let ws = w.start { row += "<\(stamp(ws))>" }
+                    row += w.text
+                }
+                if let e = l.words.last?.end ?? l.end { row += "<\(stamp(e))>" }
+            } else {
+                row += l.words.isEmpty ? l.text : l.words.map(\.text).joined()
+            }
+            out.append(row)
+        }
+        return timedWords ? out.joined(separator: "\n") : nil
     }
 
     private static func search(_ items: [URLQueryItem]) async -> [Record]? {
@@ -253,7 +351,10 @@ enum LyricsStore {
             $0.syncedLyrics?.isEmpty == false || $0.plainLyrics?.isEmpty == false || $0.instrumental == true
         }
         // Timed lyrics are worth a little length inaccuracy; a much closer plain-only match can still win.
-        func score(_ r: Record) -> Double { off(r) + (r.syncedLyrics?.isEmpty == false ? 0 : 2) }
+        // Word-synced versions win over line-synced ones of about the same length.
+        func score(_ r: Record) -> Double {
+            off(r) + (r.syncedLyrics?.isEmpty == false ? 0 : 2) - (r.hasWordSync == true ? 1 : 0)
+        }
         return usable.min { score($0) < score($1) }
     }
 }

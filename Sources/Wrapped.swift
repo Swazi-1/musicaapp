@@ -130,7 +130,8 @@ struct WrappedView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var period = WrapPeriod.allTime
     @State private var page = 0
-    @State private var progress = 0.0
+    /// When the current page started showing: the bar fills from this clock, so it can't lag behind fast taps.
+    @State private var pageStart = Date.now
     @State private var shareImage: UIImage?
 
     private static let pageTime = 7.0
@@ -170,8 +171,7 @@ struct WrappedView: View {
         .foregroundStyle(.white)
         .statusBarHidden()
         .task(id: "\(period.id)-\(page)") {
-            progress = 0
-            withAnimation(.linear(duration: Self.pageTime)) { progress = 1 }
+            pageStart = .now
             try? await Task.sleep(for: .seconds(Self.pageTime))
             guard !Task.isCancelled, page < pages.count - 1 else { return }
             go(1, pages.count)
@@ -184,6 +184,7 @@ struct WrappedView: View {
         guard next >= 0 else { return }
         guard next < count else { dismiss(); return }
         Haptic.select()
+        pageStart = .now
         withAnimation(.smooth(duration: 0.45)) { page = next }
     }
 
@@ -191,18 +192,24 @@ struct WrappedView: View {
 
     private func controls(_ count: Int, _ data: WrapData) -> some View {
         VStack {
-            HStack(spacing: 4) {
-                ForEach(0..<count, id: \.self) { i in
-                    GeometryReader { g in
-                        Capsule().fill(.white.opacity(0.3))
-                            .overlay(alignment: .leading) {
-                                Capsule().fill(.white)
-                                    .frame(width: g.size.width * (i < page ? 1 : i == page ? progress : 0))
-                            }
+            // Only the page you're on fills; earlier ones are full, later ones empty. Never animated, so fast taps
+            // can't leave several bars sliding at once.
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in
+                let now = min(max(ctx.date.timeIntervalSince(pageStart) / Self.pageTime, 0), 1)
+                HStack(spacing: 4) {
+                    ForEach(0..<count, id: \.self) { i in
+                        GeometryReader { g in
+                            Capsule().fill(.white.opacity(0.3))
+                                .overlay(alignment: .leading) {
+                                    Capsule().fill(.white)
+                                        .frame(width: g.size.width * (i < page ? 1 : i == page ? now : 0))
+                                }
+                        }
+                        .frame(height: 3)
                     }
-                    .frame(height: 3)
                 }
             }
+            .transaction { $0.animation = nil }
             .padding(.top, 10)
 
             HStack {

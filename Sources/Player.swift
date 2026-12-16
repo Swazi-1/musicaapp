@@ -1347,14 +1347,22 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 self.lyricsLoading = false
                 return
             }
-            if self.lyrics?.synced == true { self.lyricsLoading = false; return }
-            if let embedded { self.lyrics = Lyrics(plain: embedded, key: key, online: false) }
+            // Saved before word timing was read: keep showing them, but ask LRCLIB once more for a karaoke version.
+            let upgrade = saved.map { $0.v == nil && $0.synced != nil } ?? false
+            if self.lyrics?.synced == true, !upgrade { self.lyricsLoading = false; return }
+            if let embedded, self.lyrics == nil { self.lyrics = Lyrics(plain: embedded, key: key, online: false) }
             var s = saved
             // Not asked yet, or LRCLIB had no timed lyrics yet (it keeps growing, and plain-only can later gain them): ask.
-            let ask = s.map { $0.synced == nil && !$0.instrumental && $0.checked.timeIntervalSinceNow < -7 * 86400 } ?? true
+            let ask = upgrade || (s.map { $0.synced == nil && !$0.instrumental && $0.checked.timeIntervalSinceNow < -7 * 86400 } ?? true)
             if ask, let fresh = await LyricsStore.fetch(title: t.title, artist: t.artist, duration: duration) {
-                s = fresh
-                await LyricsStore.save(fresh, key)
+                // An upgrade that found nothing timed keeps the old timed lyrics (just marked as asked).
+                if upgrade, fresh.synced == nil, var old = saved {
+                    old.v = 1
+                    s = old
+                } else {
+                    s = fresh
+                }
+                if let s { await LyricsStore.save(s, key) }
             }
             guard !Task.isCancelled, self.lyricsFor == key else { return }
             if let sy = s?.synced, let l = Lyrics(synced: sy, key: key) {
