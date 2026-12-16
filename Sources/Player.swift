@@ -43,6 +43,8 @@ struct ListenStats: Codable, Sendable {
     var hours: [String: Double] = [:]
     /// Per calendar month ("2026-12"), for the Wrapped recap of a month or a year (only known from 3.0 on).
     var months: [String: Period] = [:]
+    /// When month tracking began (3.0): days before it have no month data, so Wrapped's month/year leaves them out.
+    var monthsSince: Date?
 
     struct Period: Codable, Sendable {
         var seconds: Double = 0
@@ -106,6 +108,7 @@ struct ListenStats: Codable, Sendable {
             let chunk = chunkEnd.timeIntervalSince(cursor)
             days[Self.dayKey(cursor), default: 0] += chunk
             let m = Self.monthKey(cursor)
+            if monthsSince == nil { monthsSince = cursor }
             months[m, default: Period()].seconds += chunk
             months[m, default: Period()].songs[song, default: 0] += chunk
             months[m, default: Period()].artists[artist, default: 0] += chunk
@@ -127,6 +130,7 @@ struct ListenStats: Codable, Sendable {
         lastPlayed.merge(o.lastPlayed, uniquingKeysWith: max)
         hours.merge(o.hours, uniquingKeysWith: +)
         for (k, v) in o.months { months[k, default: Period()].merge(v) }
+        if let a = o.monthsSince { monthsSince = min(monthsSince ?? a, a) }
     }
 
     /// A deleted song's own numbers go (lifetime totals stay), so a new file with the same name starts from zero.
@@ -154,7 +158,7 @@ struct ListenStats: Codable, Sendable {
         // A stats export always has at least one of these keys; `{}` would also decode (every field is optional) and
         // must still be refused. Checking for the keys, not for nonzero totals, accepts a freshly reset profile too.
         let keys: Set<String> = ["since", "seconds", "plays", "artists", "songs", "songPlays", "days",
-                                 "firstPlayed", "lastPlayed", "hours", "months"]
+                                 "firstPlayed", "lastPlayed", "hours", "months", "monthsSince"]
         guard let json = try? JSONSerialization.jsonObject(with: data),
               let object = json as? [String: Any],
               object.keys.contains(where: { keys.contains($0) }) else { return nil }
@@ -182,6 +186,7 @@ extension ListenStats {
         lastPlayed = (try? c.decodeIfPresent([String: Date].self, forKey: .lastPlayed)) ?? [:]
         hours = (try? c.decodeIfPresent([String: Double].self, forKey: .hours)) ?? [:]
         months = (try? c.decodeIfPresent([String: Period].self, forKey: .months)) ?? [:]
+        monthsSince = try? c.decodeIfPresent(Date.self, forKey: .monthsSince)
     }
 }
 

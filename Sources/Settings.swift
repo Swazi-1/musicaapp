@@ -645,6 +645,8 @@ private struct TopSongsSheet: View {
     }
 
     var body: some View {
+        // Worked out once per redraw, not again for every row.
+        let top = self.top
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
@@ -734,6 +736,8 @@ private struct FavoritesSheet: View {
     private var favorites: [Track] { player.tracks.filter { player.isFavorite($0) } }
 
     var body: some View {
+        // Worked out once per redraw, not again for every row.
+        let favorites = self.favorites
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
@@ -992,10 +996,15 @@ private struct StorageBar: View {
 /// Shown right under the Import button once a stats file is read, so importing never depends on a dialog
 /// surviving the file picker's dismissal.
 private struct ImportReview: View {
+    @Environment(Player.self) private var player
     let stats: ListenStats
     let add: () -> Void
     let replace: () -> Void
     let cancel: () -> Void
+    @State private var confirmReplace = false
+
+    /// A backup of these same stats (same start date): Add would count everything twice.
+    private var sameStats: Bool { abs(stats.since.timeIntervalSince(player.stats.since)) < 1 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1003,7 +1012,8 @@ private struct ImportReview: View {
                 IconTile(systemImage: "arrow.down.doc.fill", colors: [.green, .teal])
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Ready to Import")
-                    Text("\(StatsView.time(stats.seconds)) of listening · \(stats.plays) plays")
+                    Text(sameStats ? "This is a backup of your current stats: adding it would count everything twice."
+                                   : "\(StatsView.time(stats.seconds)) of listening · \(stats.plays) plays")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -1014,10 +1024,16 @@ private struct ImportReview: View {
                     .buttonStyle(.bordered)
                     .tint(.secondary)
                 Spacer(minLength: 0)
-                Button("Replace", action: replace)
+                Button("Replace") { confirmReplace = true }
                     .buttonStyle(.bordered)
                     .tint(.red)
+                    .confirmationDialog("Replace your listening stats?", isPresented: $confirmReplace, titleVisibility: .visible) {
+                        Button("Replace", role: .destructive, action: replace)
+                    } message: {
+                        Text("Your current stats are swapped for this file's. This can't be undone.")
+                    }
                 Button("Add", action: add)
+                    .disabled(sameStats)
                     .buttonStyle(.borderedProminent)
                     .tint(.pulse)
                     // Graphite is white in Dark Mode: the label then takes the background color so it stays readable.

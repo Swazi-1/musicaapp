@@ -91,15 +91,22 @@ struct WrapData {
             return Artist(name: name, seconds: sec, cover: cover)
         }
 
-        // Days are kept per day for all time, so streaks and the best day work for any period.
+        // Days are kept for all time, but a month or year only counts days since month tracking began: older days
+        // aren't in its minutes and top lists, and mixing them in gave a "biggest day" longer than the whole year.
+        let cal = Calendar.current
+        let earliestMonth = s.months.keys.compactMap { k -> Date? in
+            let p = k.split(separator: "-").compactMap { Int($0) }
+            return p.count == 2 ? cal.date(from: DateComponents(year: p[0], month: p[1])) : nil
+        }.min()
+        let tracked = period == .allTime ? nil : (s.monthsSince ?? earliestMonth).map { cal.startOfDay(for: $0) }
         let days: [(Date, Double)] = s.days.compactMap { k, v in
             let c = k.split(separator: "-").compactMap { Int($0) }
             guard c.count == 3, dayFilter(c[0], c[1]), let d = StatsView.date(fromKey: k) else { return nil }
+            if let tracked, d < tracked { return nil }
             return (d, v)
         }
         daysWithMusic = days.count
         bestDay = days.max { $0.1 < $1.1 }.map { (date: $0.0, seconds: $0.1) }
-        let cal = Calendar.current
         var run = 0, best = 0, prev: Date?
         for d in days.map(\.0).sorted() {
             run = prev.flatMap { cal.dateComponents([.day], from: $0, to: d).day } == 1 ? run + 1 : 1
@@ -173,6 +180,9 @@ struct WrappedView: View {
         .statusBarHidden()
         .task(id: "\(period.id)-\(page)") {
             pageStart = .now
+            // The intro waits for a tap ("Tap to continue"): it holds the period menu, which an automatic page
+            // turn used to yank away while it was open.
+            guard page > 0 else { return }
             try? await Task.sleep(for: .seconds(Self.pageTime))
             guard !Task.isCancelled, page < pages.count - 1 else { return }
             go(1, pages.count)
@@ -203,7 +213,7 @@ struct WrappedView: View {
                             Capsule().fill(.white.opacity(0.3))
                                 .overlay(alignment: .leading) {
                                     Capsule().fill(.white)
-                                        .frame(width: g.size.width * (i < page ? 1 : i == page ? now : 0))
+                                        .frame(width: g.size.width * (i < page ? 1 : i == page && page > 0 ? now : 0))
                                 }
                         }
                         .frame(height: 3)
@@ -242,7 +252,7 @@ struct WrappedView: View {
 
             Spacer()
 
-            if page == count - 1 {
+            if page == count - 1, count > 1 {
                 shareButton(data)
             }
         }
@@ -418,7 +428,7 @@ struct WrappedView: View {
             habit("flame.fill", "\(d.longestStreak)", d.longestStreak == 1 ? "day streak, your longest" : "days in a row, your longest streak")
             if let b = d.bestDay {
                 habit("trophy.fill", StatsView.time(b.seconds),
-                      "on \(b.date.formatted(.dateTime.weekday(.wide).day().month(.wide))), your biggest day")
+                      "on \(b.date.formatted(Calendar.current.isDate(b.date, equalTo: .now, toGranularity: .year) ? .dateTime.weekday(.wide).day().month(.wide) : .dateTime.day().month(.wide).year())), your biggest day")
             }
             Spacer()
         }

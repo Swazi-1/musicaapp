@@ -63,7 +63,7 @@ struct StatsView: View {
                 .buttonStyle(.plain)
 
             StatsHero(seconds: s.seconds, since: s.since, week: week, average: weekTotal / avgDays,
-                      change: lastWeek >= 60 ? (weekTotal - lastWeek) / lastWeek : nil)
+                      change: tracked >= 14 && lastWeek >= 60 ? (weekTotal - lastWeek) / lastWeek : nil)
 
             HStack(spacing: 12) {
                 LibraryStat(icon: "play.fill", value: "\(s.plays)", label: s.plays == 1 ? "Play" : "Plays")
@@ -240,13 +240,15 @@ struct StatsView: View {
     /// The longest run of days in a row with music, ever.
     static func longestStreak(_ s: ListenStats) -> Int {
         let cal = Calendar.current
-        let all = Set(s.days.keys.compactMap { date(fromKey: $0) })
+        // Start of day on both sides: where a DST change skips midnight, that day starts at 01:00 and "+1 day" from
+        // it never matched the next day, splitting the run.
+        let all = Set(s.days.keys.compactMap { date(fromKey: $0).map { cal.startOfDay(for: $0) } })
         var best = 0
         // Only start counting at the first day of each run.
-        for d in all where !all.contains(cal.date(byAdding: .day, value: -1, to: d) ?? d) {
+        for d in all where !all.contains(cal.date(byAdding: .day, value: -1, to: d).map { cal.startOfDay(for: $0) } ?? d) {
             var n = 1
             var x = d
-            while let next = cal.date(byAdding: .day, value: 1, to: x), all.contains(next) {
+            while let next = cal.date(byAdding: .day, value: 1, to: x).map({ cal.startOfDay(for: $0) }), all.contains(next) {
                 n += 1
                 x = next
             }
