@@ -457,11 +457,6 @@ struct LyricsView: View {
             if line.text.isEmpty {
                 PauseDots(start: line.time, end: end, size: size, on: on)
                     .accessibilityHidden(true)
-            } else if let words = line.words {
-                // Always laid out word by word (sung or not), so the line wraps the same before and while it's sung.
-                KaraokeLine(words: words, end: line.wordsEnd ?? end, size: size, active: line.id == active)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(line.text)
             } else {
                 Text(line.text).font(.system(size: size, weight: .bold))
             }
