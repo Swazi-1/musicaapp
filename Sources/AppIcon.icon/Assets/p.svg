@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- "p" monogram: a ring for the bowl and a rounded stem, as filled shapes so the glass reads cleanly. -->
+  <path fill="#FFFFFF" fill-rule="evenodd" d="M558 227a224 224 0 1 1 0 448a224 224 0 1 1 0-448zM558 317a134 134 0 1 0 0 268a134 134 0 1 0 0-268z"/>
+  <path fill="#FFFFFF" d="M334 451h90v358a45 45 0 0 1-90 0z"/>
+</svg>

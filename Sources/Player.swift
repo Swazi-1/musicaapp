@@ -276,11 +276,36 @@ enum Artwork {
         return Color(hue: h, saturation: min(s, 0.6), brightness: min(max(v, 0.22), 0.42))
     }
 
+    static let defaultPalette = [Color](repeating: Color(white: 0.18), count: 9)
+
+    /// The cover shrunk to 3×3 pixels: each spot keeps the color of its part of the cover, toned down like `background`
+    /// so white text stays readable. Feeds the player's moving mesh, so its colors sit where they are on the cover.
+    static func palette(of img: UIImage) -> [Color] {
+        guard let cg = img.cgImage else { return defaultPalette }
+        var px = [UInt8](repeating: 0, count: 3 * 3 * 4)
+        let ok = px.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(data: buf.baseAddress, width: 3, height: 3, bitsPerComponent: 8, bytesPerRow: 12,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 3, height: 3))
+            return true
+        }
+        guard ok else { return defaultPalette }
+        return stride(from: 0, to: px.count, by: 4).map { i in
+            var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
+            UIColor(red: CGFloat(px[i]) / 255, green: CGFloat(px[i + 1]) / 255, blue: CGFloat(px[i + 2]) / 255, alpha: 1)
+                .getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+            return Color(hue: h, saturation: min(s * 1.1, 0.7), brightness: min(max(v, 0.18), 0.5))
+        }
+    }
+
     /// Shown on the lock screen when a song has no cover art.
     static let placeholder: UIImage = {
         let s: CGFloat = 600
         return UIGraphicsImageRenderer(size: CGSize(width: s, height: s)).image { ctx in
-            let colors = [UIColor.systemPink.cgColor, UIColor.systemPurple.cgColor] as CFArray
+            let colors = [UIColor(red: 99 / 255, green: 99 / 255, blue: 102 / 255, alpha: 1).cgColor,
+                          UIColor(red: 44 / 255, green: 44 / 255, blue: 46 / 255, alpha: 1).cgColor] as CFArray
             if let g = CGGradient(colorsSpace: nil, colors: colors, locations: nil) {
                 ctx.cgContext.drawLinearGradient(g, start: .zero, end: CGPoint(x: s, y: s), options: [])
             }
@@ -313,7 +338,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var tracks: [Track] = []
     private(set) var current: Track?
     private(set) var isPlaying = false
-    private(set) var art: UIImage?
+    /// Setting the cover also sets the 3×3 colors the player's living background is made of.
+    private(set) var art: UIImage? { didSet { palette = art.map { Artwork.palette(of: $0) } ?? Artwork.defaultPalette } }
+    /// Nine colors from the cover, row by row (top left first), for the moving background in the full player.
+    private(set) var palette = Artwork.defaultPalette
     private(set) var background = Artwork.defaultBackground
     private(set) var favorites = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
     private(set) var shuffle = UserDefaults.standard.bool(forKey: "shuffle") || UserDefaults.standard.bool(forKey: "alwaysShuffle")
@@ -363,8 +391,6 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var metadataRefresh: Set<String> = []
     /// Imports run one after another (multi-file AirDrop can send several "Open with" events at once).
     @ObservationIgnored private var importTail: Task<Void, Never>?
-    /// Result of the copy inside the import chain, handed back to the restore caller.
-    @ObservationIgnored private var restoreOutcome: (skipped: [String], replaced: [String])?
     /// One writer at a time, so two quick library changes can't land on disk in the wrong order.
     @ObservationIgnored private var librarySaveTask: Task<Void, Never>?
     /// Serial writer for queue.json: encoding a shuffled whole-library order is not main-actor work.
@@ -614,35 +640,6 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         return Track(url: url, title: title, artist: artist, added: added)
     }
 
-    /// A restore has its own summary, so it copies the same way without setting the import alert.
-    /// It also joins the import chain, so a restore and an AirDrop import can't claim the same name.
-    func restoreBackupSongs(_ urls: [URL]) async -> (skipped: [String], replaced: [String]) {
-        restoreOutcome = nil
-        let previous = importTail
-        let work = Task { [weak self] in
-            _ = await previous?.value
-            guard let self else { return }
-            self.restoreOutcome = await self.performRestoreCopy(urls)
-        }
-        importTail = work
-        await work.value
-        let outcome = restoreOutcome ?? (skipped: [], replaced: [])
-        restoreOutcome = nil
-        return outcome
-    }
-
-    private func performRestoreCopy(_ urls: [URL]) async -> (skipped: [String], replaced: [String]) {
-        let d = dir
-        let (skipped, replaced) = await Task.detached(priority: .userInitiated) { await Self.copyIn(urls, to: d) }.value
-        if !replaced.isEmpty {
-            Artwork.forget(replaced.map { dir.appendingPathComponent($0, isDirectory: false) })
-            for name in replaced { LyricsStore.forget(name) }
-        }
-        await reload(refreshing: Set(replaced))
-        if let c = current, replaced.contains(c.url.lastPathComponent) { refreshCurrentArtwork() }
-        return (skipped, replaced)
-    }
-
     /// Copies on a background thread so big imports don't freeze the app. Skips songs already in the library.
     /// Files that can't be added are named in `importNotice` instead of vanishing without a word.
     func importFiles(_ urls: [URL]) async {
@@ -779,6 +776,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         return true
     }
 
+    /// Copies through a file coordinator, so a file in iCloud Drive is downloaded and read with the daemon's cooperation.
+    nonisolated private static func coordinatedCopy(from src: URL, to dest: URL) throws {
+        var coordError: NSError?
+        var copyError: Error?
+        NSFileCoordinator().coordinate(readingItemAt: src, options: [], error: &coordError) { read in
+            do { try FileManager.default.copyItem(at: read, to: dest) } catch { copyError = error }
+        }
+        if let e = coordError ?? copyError { throw e }
+    }
+
     /// Returns the names of the files that couldn't be added, and of the songs replaced by a new version.
     nonisolated private static func copyIn(_ urls: [URL], to dir: URL) async -> (skipped: [String], replaced: [String]) {
         let fm = FileManager.default
@@ -803,16 +810,29 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 if fromInbox { try? fm.removeItem(at: u) }
                 continue
             }
+            // Already a file of the library itself.
+            if src.deletingLastPathComponent().path == dir.resolvingSymlinksInPath().path { continue }
             // AirDrop that launched the app: launch already moved it from Documents/Inbox into the library.
-            guard fm.fileExists(atPath: src.path) else {
+            if fromInbox, !fm.fileExists(atPath: src.path) {
                 if !fm.fileExists(atPath: dir.appendingPathComponent(u.lastPathComponent, isDirectory: false).path) {
                     skipped.append(u.lastPathComponent)
                 }
                 continue
             }
-            guard opens(src) else {
+            // Bring the file in first (a coordinated copy downloads an iCloud file that isn't on the phone yet), then run
+            // every check on that local copy. Checking the original first failed on iCloud files still in the cloud.
+            // Hidden ".incoming-" name: a kill mid-copy never leaves a half song in the library (cleaned at launch).
+            let tmp = dir.appendingPathComponent(".incoming-\(UUID().uuidString).\(u.pathExtension)", isDirectory: false)
+            do {
+                if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try coordinatedCopy(from: u, to: tmp) }
+            } catch {
+                try? fm.removeItem(at: tmp)
                 skipped.append(u.lastPathComponent)
-                if fromInbox { try? fm.removeItem(at: u) }
+                continue
+            }
+            guard opens(tmp) else {
+                try? fm.removeItem(at: tmp)
+                skipped.append(u.lastPathComponent)
                 continue
             }
             let base = u.deletingPathExtension().lastPathComponent, ext = u.pathExtension
@@ -822,54 +842,35 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 // Same name and same size = already in the library. Same name and length but another size = a new
                 // version of that song (lyrics or a cover added to its tags). Same name, different song = "Name 2.mp3".
                 // Tags decide the last two cases: an identical file name and length alone must never destroy a song.
-                if dest.resolvingSymlinksInPath().path == src.path { dup = true; break }
-                let sameSize = size(dest) == size(src)
-                let a = length(dest), b = length(src)
-                let sameLength = a != nil && b != nil && abs(a! - b!) < 1
-                if sameSize {
+                if size(dest) == size(tmp) {
                     // Same name and size: only an exact copy is already in the library. A different file of the same
                     // size is a different song, so it gets "Name 2" instead of being dropped.
-                    if fm.contentsEqual(atPath: dest.path, andPath: src.path) { dup = true; break }
-                } else if sameLength {
+                    if fm.contentsEqual(atPath: dest.path, andPath: tmp.path) { dup = true; break }
+                } else if let a = length(dest), let b = length(tmp), abs(a - b) < 1 {
                     // Same name, same length, another size: a re-tagged version. Tags confirm it's the same recording;
                     // otherwise it gets "Name 2" instead of destroying the old file.
-                    let old = await tags(dest)
-                    let new = await tags(src)
+                    let old = await tags(dest), new = await tags(tmp)
                     if sameRecording(old, new) { update = true; break }
                 }
                 n += 1
                 dest = dir.appendingPathComponent("\(base) \(n).\(ext)", isDirectory: false)
             }
-            if dup {
-                if fromInbox { try? fm.removeItem(at: u) }
-                continue
-            }
-            if update {
-                // Swapped in under the old file's name, so its plays, favorite and place in the queue stay.
-                let tmp = dir.appendingPathComponent(".incoming-\(dest.lastPathComponent)", isDirectory: false)
-                // Replacing doesn't keep the old creation date, and without it a purged Caches folder would make
-                // this song jump to the top of Recently Added.
-                let added = (try? dest.resourceValues(forKeys: [.creationDateKey]).creationDate)
-                do {
+            do {
+                if dup {
                     try? fm.removeItem(at: tmp)
-                    if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try PulseBackup.coordinatedCopy(from: u, to: tmp) }
+                } else if update {
+                    // Swapped in under the old file's name, so its plays, favorite and place in the queue stay.
+                    // Replacing doesn't keep the old creation date, and without it a purged Caches folder would make
+                    // this song jump to the top of Recently Added.
+                    let added = (try? dest.resourceValues(forKeys: [.creationDateKey]).creationDate)
                     _ = try fm.replaceItemAt(dest, withItemAt: tmp)
                     if let added { try? fm.setAttributes([.creationDate: added], ofItemAtPath: dest.path) }
                     replaced.append(dest.lastPathComponent)
-                } catch {
-                    try? fm.removeItem(at: tmp)
-                    skipped.append(u.lastPathComponent)
+                } else {
+                    try fm.moveItem(at: tmp, to: dest)
+                    // A copy keeps the original file's creation date: stamp it as added now, for Recently Added.
+                    try? fm.setAttributes([.creationDate: Date.now], ofItemAtPath: dest.path)
                 }
-                continue
-            }
-            // Copy next to the library first, then rename: a kill mid-copy never leaves a half song in the library.
-            let tmp = dir.appendingPathComponent(".incoming-\(dest.lastPathComponent)", isDirectory: false)
-            do {
-                try? fm.removeItem(at: tmp)
-                if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try PulseBackup.coordinatedCopy(from: u, to: tmp) }
-                try fm.moveItem(at: tmp, to: dest)
-                // A copy keeps the original file's creation date: stamp it as added now, for Recently Added.
-                try? fm.setAttributes([.creationDate: Date.now], ofItemAtPath: dest.path)
             } catch {
                 try? fm.removeItem(at: tmp)
                 skipped.append(u.lastPathComponent)
@@ -948,15 +949,6 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         saveFavorites()
     }
 
-    /// Restore favorites from a backup without losing any that are already here.
-    func restoreFavorites(_ names: Set<String>) {
-        let available = Set(tracks.map { $0.url.lastPathComponent })
-        let merged = favorites.union(names.intersection(available))
-        guard merged != favorites else { return }
-        favorites = merged
-        saveFavorites()
-    }
-
     private func saveFavorites() { UserDefaults.standard.set(Array(favorites), forKey: "favorites") }
 
     // MARK: Queue
@@ -1016,10 +1008,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     /// Jump to a song further down the list without reshuffling. If it won't open, the list stays where it was.
+    /// Shuffled, the picked song is moved to right after the one playing, so Back returns to the song you were on
+    /// (it used to go to whatever sat above the picked song in the shuffle order). The songs you skipped over stay up next.
     func jump(to t: Track) {
-        let was = anchor
+        let was = anchor, wasShuffled = shuffled
+        if shuffle, let a = was, a != t, let j = shuffled.firstIndex(of: t) {
+            shuffled.remove(at: j)
+            shuffled.insert(t, at: (shuffled.firstIndex(of: a) ?? -1) + 1)
+        }
         anchor = t
-        if !start(t) { anchor = was }
+        if !start(t) { anchor = was; shuffled = wasShuffled }
     }
 
     // MARK: Playback
@@ -1264,13 +1262,6 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         return nil
     }
 
-    /// Saved lyrics just changed (restore): read them again for the song that's already loaded.
-    func refreshCurrentLyrics() {
-        guard let t = current, let a = audio else { return }
-        lyricsFor = nil
-        loadLyrics(t, duration: a.duration)
-    }
-
     /// Timed lyrics saved earlier, else the file's own lyrics, then LRCLIB (once per song, saved for offline after):
     /// timed lyrics found there replace the file's plain ones.
     private func loadLyrics(_ t: Track, duration: TimeInterval) {
@@ -1319,8 +1310,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         if on {
             try? AVAudioSession.sharedInstance().setActive(true)
-            // A pause in the middle of a crossfade leaves the volume part-way: back to full.
-            if sleepEnd == nil { a.volume = 1 }
+            // A pause in the middle of a crossfade leaves the volume part-way: back to full, unless the sleep timer's
+            // own fade-out (its last 6 s) is running. A running timer used to keep the half volume until it ended.
+            if sleepEnd.map({ $0.timeIntervalSinceNow > 6 }) ?? true { a.volume = 1 }
             a.play()
             startPositionSaving()
             planGapless()

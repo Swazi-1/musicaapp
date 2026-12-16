@@ -21,7 +21,7 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
 - **Gapless playback and crossfade (0–12 s):** the next song is loaded ahead and starts on the exact end of the current one, or blends in
 - **Song Stats** in every song's ⋯ menu: plays, time, rank, first and last played, file details
 - **Sleep timer:** 15 to 60 min or end of song, with a soft fade-out
-- **Settings** (gear): Always Shuffle, Haptics, Player Color from Cover, top 3 songs and favorites lists, stats export / import, and a full backup to a folder you choose in iCloud Drive
+- **Settings** (gear): Always Shuffle, Haptics, Player Color from Cover, top 3 songs and favorites lists, and stats export / import. Songs, lyrics, stats and favorites are in the iPhone's own iCloud backup automatically
 - **Listening stats** (in Settings):
   - lifetime listening time
   - a chart of the last 7 days

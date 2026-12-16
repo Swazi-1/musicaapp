@@ -7,13 +7,13 @@ import UIKit.UIGestureRecognizerSubclass
 import UniformTypeIdentifiers
 
 extension Color {
-    /// The app icon's purple (#7C3AED), a touch lighter in dark mode so it reads well on black.
+    /// Monochrome like the app icon (a white "p" on graphite): near-black in Light Mode, white in Dark Mode.
     static let pulse = Color(UIColor { $0.userInterfaceStyle == .dark
-        ? UIColor(red: 0.58, green: 0.39, blue: 1, alpha: 1)
-        : UIColor(red: 124 / 255, green: 58 / 255, blue: 237 / 255, alpha: 1) })
-    /// The app icon's gradient, for songs without a cover.
-    static let iconPink = Color(red: 1, green: 55 / 255, blue: 95 / 255)
-    static let iconPurple = Color(red: 124 / 255, green: 58 / 255, blue: 237 / 255)
+        ? .white
+        : UIColor(red: 28 / 255, green: 28 / 255, blue: 30 / 255, alpha: 1) })
+    /// The app icon's graphite gradient, for songs without a cover, charts and tiles (white symbols read on it in both modes).
+    static let iconTop = Color(red: 99 / 255, green: 99 / 255, blue: 102 / 255)
+    static let iconBottom = Color(red: 44 / 255, green: 44 / 255, blue: 46 / 255)
 }
 
 @main
@@ -553,7 +553,7 @@ struct ArtPlaceholder: View {
     var symbolSize: CGFloat
     var body: some View {
         ZStack {
-            LinearGradient(colors: [.iconPink, .iconPurple], startPoint: .topLeading, endPoint: .bottomTrailing)
+            LinearGradient(colors: [.iconTop, .iconBottom], startPoint: .topLeading, endPoint: .bottomTrailing)
             Image(systemName: "music.note")
                 .font(.system(size: symbolSize, weight: .semibold))
                 .foregroundStyle(.white)
@@ -603,6 +603,7 @@ struct NowPlayingView: View {
     @Environment(Player.self) private var player
     @Binding var isPresented: Bool
     @AppStorage("coverColor") private var coverColor = true
+    @AppStorage("livingBackground") private var living = true
     @State private var pane = PlayerPane.art
     @State private var showSleep = false
     @State private var drag: CGFloat = 0
@@ -664,10 +665,16 @@ struct NowPlayingView: View {
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
         .background {
-            RoundedRectangle(cornerRadius: drag > 0 ? 40 : 0, style: .continuous)
-                .fill(LinearGradient(colors: [bg, bg.mix(with: .black, by: 0.45)], startPoint: .top, endPoint: .bottom))
-                .animation(.easeInOut(duration: 0.6), value: bg)
-                .ignoresSafeArea()
+            Group {
+                if coverColor, living {
+                    LivingBackground()
+                } else {
+                    LinearGradient(colors: [bg, bg.mix(with: .black, by: 0.45)], startPoint: .top, endPoint: .bottom)
+                        .animation(.easeInOut(duration: 0.6), value: bg)
+                }
+            }
+            .clipShape(.rect(cornerRadius: drag > 0 ? 40 : 0, style: .continuous))
+            .ignoresSafeArea()
         }
         .offset(y: drag)
         .onChange(of: dragging) { _, now in
@@ -870,6 +877,32 @@ struct NowPlayingView: View {
                 .accessibilityLabel("Queue")
                 .frame(maxWidth: .infinity)
         }
+    }
+}
+
+/// The player's living background: the cover's colors (3×3, each where it sits on the cover) in a mesh that slowly drifts.
+/// The drift follows the song's play position, so it stands still while paused (no timer then), carries on exactly
+/// where it stopped, and a new song fades over to its own colors.
+struct LivingBackground: View {
+    @Environment(Player.self) private var player
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !player.isPlaying)) { _ in
+            MeshGradient(width: 3, height: 3, points: Self.points(player.time), colors: player.palette, smoothsColors: true)
+        }
+        .animation(.easeInOut(duration: 0.9), value: player.palette)
+        // Darker towards the controls, so white text and the bars stay readable on any cover.
+        .overlay(LinearGradient(colors: [.black.opacity(0.1), .black.opacity(0.5)], startPoint: .top, endPoint: .bottom))
+    }
+
+    /// Corners stay put, the edge points slide along their side and the middle one wanders: slow, never repeating quickly.
+    private static func points(_ t: TimeInterval) -> [SIMD2<Float>] {
+        func w(_ speed: Double, _ phase: Double, _ amp: Double = 0.14) -> Float { Float(sin(t * speed + phase) * amp) }
+        return [
+            [0, 0], [0.5 + w(0.21, 0), 0], [1, 0],
+            [0, 0.5 + w(0.17, 1)], [0.5 + w(0.13, 2, 0.2), 0.5 + w(0.19, 3, 0.2)], [1, 0.5 + w(0.23, 4)],
+            [0, 1], [0.5 + w(0.15, 5), 1], [1, 1],
+        ]
     }
 }
 

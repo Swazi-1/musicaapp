@@ -17,6 +17,7 @@ struct SettingsView: View {
     @AppStorage("crossfade") private var crossfade = 0.0
     @AppStorage("haptics") private var haptics = true
     @AppStorage("coverColor") private var coverColor = true
+    @AppStorage("livingBackground") private var living = true
     @State private var exporting = false
     @State private var exportDoc: StatsDocument?
     @State private var importing = false
@@ -50,6 +51,11 @@ struct SettingsView: View {
                         SettingsCard {
                             PlayerLookPicker(coverColor: $coverColor,
                                              sample: player.current == nil ? Self.samplePurple : player.background)
+                            CardDivider()
+                            SettingsToggle(icon: "sparkles", colors: [.purple, .pink], title: "Living Background",
+                                           subtitle: "The cover's colors slowly move behind the player", isOn: $living)
+                                .disabled(!coverColor)
+                                .opacity(coverColor ? 1 : 0.5)
                             CardDivider()
                             SettingsToggle(icon: "hand.tap.fill", colors: [.teal, .blue], title: "Haptics",
                                            subtitle: "Little taps on buttons and swipes", isOn: $haptics)
@@ -120,11 +126,6 @@ struct SettingsView: View {
                                 .foregroundStyle(.red)
                                 .padding(.horizontal, 4)
                         }
-                    }
-
-                    SettingsGroup("iCloud Backup",
-                                  footer: "Saves your songs, lyrics, listening stats and favorites to a folder you choose in iCloud Drive. Keep Pulse open while it copies. Restoring adds missing songs, lets you merge or replace stats, and merges favorites.") {
-                        BackupSettingsCard()
                     }
 
                     SettingsGroup("Library") {
@@ -267,7 +268,8 @@ private struct SettingsToggle: View {
                 }
             }
         }
-        .tint(.pulse)
+        // Apple's green switch: a white switch on a white accent (Dark Mode) would hide its knob.
+        .tint(.green)
         .padding(.vertical, 12)
     }
 }
@@ -327,7 +329,7 @@ private struct ListeningCard: View {
         .padding(18)
         .background {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(LinearGradient(colors: [.iconPink, .iconPurple], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .fill(LinearGradient(colors: [.iconTop, .iconBottom], startPoint: .topLeading, endPoint: .bottomTrailing))
                 .overlay(alignment: .topTrailing) {
                     Circle().fill(.white.opacity(0.12)).frame(width: 160, height: 160).offset(x: 50, y: -70)
                 }
@@ -384,15 +386,15 @@ private struct CrossfadeDiagram: View {
             let fade = min(overlap / bar, 1)
             ZStack(alignment: .topLeading) {
                 Capsule()
-                    .fill(LinearGradient(stops: [.init(color: .iconPurple, location: 0),
-                                                 .init(color: .iconPurple, location: 1 - fade),
-                                                 .init(color: .iconPurple.opacity(0.12), location: 1)],
+                    .fill(LinearGradient(stops: [.init(color: .iconBottom, location: 0),
+                                                 .init(color: .iconBottom, location: 1 - fade),
+                                                 .init(color: .iconBottom.opacity(0.12), location: 1)],
                                          startPoint: .leading, endPoint: .trailing))
                     .frame(width: bar, height: 14)
                 Capsule()
-                    .fill(LinearGradient(stops: [.init(color: .iconPink.opacity(0.12), location: 0),
-                                                 .init(color: .iconPink, location: fade),
-                                                 .init(color: .iconPink, location: 1)],
+                    .fill(LinearGradient(stops: [.init(color: .iconTop.opacity(0.12), location: 0),
+                                                 .init(color: .iconTop, location: fade),
+                                                 .init(color: .iconTop, location: 1)],
                                          startPoint: .leading, endPoint: .trailing))
                     .frame(width: bar, height: 14)
                     .offset(x: bar - overlap + gap, y: 20)
@@ -462,7 +464,7 @@ private struct PlayerPreview: View {
             .overlay {
                 VStack(spacing: 5) {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(LinearGradient(colors: [.iconPink, .iconPurple], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .fill(LinearGradient(colors: [.iconTop, .iconBottom], startPoint: .topLeading, endPoint: .bottomTrailing))
                         .frame(width: 38, height: 38)
                         .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
                     Capsule().fill(.white.opacity(0.85)).frame(width: 44, height: 4).padding(.top, 3)
@@ -724,7 +726,7 @@ private struct FavoriteSongRow: View {
 private struct AboutFooter: View {
     var body: some View {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "2.1.2"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "2.4.0"
         VStack(spacing: 8) {
             Image("AppLogo")
                 .resizable()
@@ -808,7 +810,7 @@ private struct StorageSheet: View {
     private static func entries(_ b: StorageBreakdown) -> [StorageEntry] {
         [
             StorageEntry(title: "Songs", subtitle: b.songCount == 1 ? "1 file" : "\(b.songCount) files",
-                         icon: "music.note", colors: [.pink, .purple], barColor: .iconPink, bytes: b.songs),
+                         icon: "music.note", colors: [.iconTop, .iconBottom], barColor: .iconTop, bytes: b.songs),
             StorageEntry(title: "Cover Art", subtitle: "Saved covers for the list",
                          icon: "photo.fill", colors: [.orange, .yellow], barColor: .orange, bytes: b.artwork),
             StorageEntry(title: "Lyrics", subtitle: "Timed and plain lyrics, kept offline",
@@ -865,7 +867,7 @@ private struct StorageHero: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(LinearGradient(colors: [.iconPink, .iconPurple], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .fill(LinearGradient(colors: [.iconTop, .iconBottom], startPoint: .topLeading, endPoint: .bottomTrailing))
                 .overlay(alignment: .topTrailing) {
                     Circle().fill(.white.opacity(0.12)).frame(width: 160, height: 160).offset(x: 50, y: -70)
                 }
@@ -934,6 +936,8 @@ private struct ImportReview: View {
                 Button("Add", action: add)
                     .buttonStyle(.borderedProminent)
                     .tint(.pulse)
+                    // The accent is white in Dark Mode: the label takes the background color so it stays readable.
+                    .foregroundStyle(Color(.systemBackground))
             }
         }
         .padding(16)

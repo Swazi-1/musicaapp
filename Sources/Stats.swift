@@ -320,7 +320,7 @@ private struct StatsHero: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(LinearGradient(colors: [.iconPink, .iconPurple], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .fill(LinearGradient(colors: [.iconTop, .iconBottom], startPoint: .topLeading, endPoint: .bottomTrailing))
                 .overlay(alignment: .topTrailing) {
                     Circle().fill(.white.opacity(0.12)).frame(width: 180, height: 180).offset(x: 60, y: -80)
                 }
@@ -415,7 +415,7 @@ private struct Trophy: Identifiable {
                icon: "bolt.fill", colors: [.purple, .indigo]),
         Trophy(hours: 10_000, title: "Living Legend",
                note: "Ten thousand hours. Music is your second language.",
-               icon: "crown.fill", colors: [.iconPink, .iconPurple]),
+               icon: "crown.fill", colors: [.iconTop, .iconBottom]),
     ]
 }
 
@@ -559,7 +559,7 @@ private struct TrophyBar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.08))
                 Capsule()
-                    .fill(LinearGradient(colors: [.iconPink, .iconPurple], startPoint: .leading, endPoint: .trailing))
+                    .fill(LinearGradient(colors: [.iconTop, .iconBottom], startPoint: .leading, endPoint: .trailing))
                     .frame(width: g.size.width * min(max(fraction, 0), 1))
             }
         }
@@ -580,12 +580,12 @@ private struct TopArtistBall: View {
         VStack(spacing: 14) {
             ZStack {
                 Circle()
-                    .fill(LinearGradient(colors: [.iconPink.opacity(0.5), .iconPurple.opacity(0.5)],
+                    .fill(LinearGradient(colors: [.iconTop.opacity(0.5), .iconBottom.opacity(0.5)],
                                          startPoint: .topLeading, endPoint: .bottomTrailing))
                     .frame(width: 186, height: 186)
                     .blur(radius: 30)
                 Circle()
-                    .fill(LinearGradient(colors: [.iconPink, .iconPurple],
+                    .fill(LinearGradient(colors: [.iconTop, .iconBottom],
                                          startPoint: .topLeading, endPoint: .bottomTrailing))
                     .frame(width: 164, height: 164)
                 ArtworkView(url: cover, size: 152, radius: 76)
