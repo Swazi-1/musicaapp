@@ -532,9 +532,8 @@ struct LyricsView: View {
     }
 }
 
-/// A karaoke line, Apple Music style: each word lights up with a soft left-to-right wipe exactly while it's sung and
-/// rises a touch; words not sung yet stay dim. No glow. Only the line being sung animates (every frame, none while
-/// paused); the others are plain words in the same layout.
+/// A karaoke line: one Text (wraps exactly like the plain lines), each word turning bright as it's sung with a
+/// quick fade. Only the line being sung animates; the others are plain text.
 private struct KaraokeLine: View {
     @Environment(Player.self) private var player
     let words: [LyricLine.Word]
@@ -545,112 +544,21 @@ private struct KaraokeLine: View {
     var body: some View {
         if active {
             TimelineView(.animation(paused: !player.isPlaying)) { _ in
-                flow(now: player.lyricsTime)
+                line(player.lyricsTime)
             }
-            // A jump while paused doesn't tick the paused timeline: redraw once so the words match the new spot.
             .id(player.seekCount)
         } else {
-            flow(now: nil)
+            Text(words.map(\.text).joined()).font(.system(size: size, weight: .bold))
         }
     }
 
-    private func flow(now: TimeInterval?) -> some View {
-        WordFlow(space: size * 0.26, lineSpacing: size * 0.12, gaps: words.map { $0.text.last == " " }) {
-            ForEach(words.indices, id: \.self) { i in
-                let text = words[i].text.trimmingCharacters(in: .whitespaces)
-                if let now {
-                    KaraokeWord(text: text, size: size, progress: progress(i, now))
-                } else {
-                    Text(text).font(.system(size: size, weight: .bold))
-                }
-            }
+    private func line(_ now: TimeInterval) -> Text {
+        words.reduce(Text("")) { (t: Text, w: LyricLine.Word) -> Text in
+            let f = min(max((now - w.time) / 0.18, 0), 1)
+            return Text("\(t)\(Text(w.text).foregroundStyle(.white.opacity(0.35 + 0.65 * f)))")
         }
+        .font(.system(size: size, weight: .bold))
     }
-
-    /// 0 before the word starts, 1 once it's done. A word lasts until the next one starts (the last one until the
-    /// line ends), capped so a word before a long pause doesn't crawl.
-    private func progress(_ i: Int, _ now: TimeInterval) -> Double {
-        let start = words[i].time
-        let next = i + 1 < words.count ? words[i + 1].time : end
-        let length = min(max(next - start, 0.12), 1.6)
-        return min(max((now - start) / length, 0), 1)
-    }
-}
-
-/// One word: dim, with the bright copy wiped in over it from the left as it's sung.
-private struct KaraokeWord: View {
-    let text: String
-    let size: CGFloat
-    let progress: Double
-
-    var body: some View {
-        let soft = 0.35
-        let lead = progress * (1 + soft)
-        let rise = progress * progress * (3 - 2 * progress)
-        Text(text)
-            .font(.system(size: size, weight: .bold))
-            .foregroundStyle(.white.opacity(0.35))
-            .overlay {
-                Text(text)
-                    .font(.system(size: size, weight: .bold))
-                    .foregroundStyle(.white)
-                    .mask {
-                        LinearGradient(stops: [.init(color: .black, location: 0),
-                                               .init(color: .black, location: min(max(lead - soft, 0), 1)),
-                                               .init(color: .clear, location: min(max(lead, 0), 1)),
-                                               .init(color: .clear, location: 1)],
-                                       startPoint: .leading, endPoint: .trailing)
-                    }
-            }
-            .offset(y: -size * 0.05 * rise)
-    }
-}
-
-/// Lays words out like a paragraph: left to right, wrapping to a new line when the next word doesn't fit.
-private struct WordFlow: Layout {
-    let space: CGFloat
-    let lineSpacing: CGFloat
-    /// Whether a space follows word i (parts of one word, like "Ba" "by", sit together).
-    let gaps: [Bool]
-
-    // Measured and placed at the same width: the full width offered. Reporting only the widest row made the line
-    // get placed narrower than it was measured, so words wrapped onto an extra row that spilled over the line above.
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? .infinity
-        let size = arrange(width, subviews).size
-        return CGSize(width: width.isFinite ? width : size.width, height: size.height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let spots = arrange(proposal.width ?? bounds.width, subviews).spots
-        for (i, p) in spots.enumerated() {
-            subviews[i].place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: .unspecified)
-        }
-    }
-
-    private func arrange(_ width: CGFloat, _ subviews: Subviews) -> (spots: [CGPoint], size: CGSize) {
-        var spots: [CGPoint] = []
-        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, widest: CGFloat = 0
-        for (i, v) in subviews.enumerated() {
-            let s = v.sizeThatFits(.unspecified)
-            let glued = i > 0 && !(gaps[safe: i - 1] ?? true)
-            if x > 0, x + s.width > width, !glued {
-                y += rowHeight + lineSpacing
-                x = 0
-                rowHeight = 0
-            }
-            spots.append(CGPoint(x: x, y: y))
-            x += s.width
-            widest = max(widest, x)
-            if gaps[safe: i] ?? true { x += space }
-            rowHeight = max(rowHeight, s.height)
-        }
-        return (spots, CGSize(width: widest, height: y + rowHeight))
-    }
-}
-
-private extension Array {
-    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }
 
 /// Apple Music style music-only dots: they light up one after another over the pause, each growing a little and
