@@ -3,10 +3,20 @@ import SwiftUI
 // MARK: - Lyrics model
 
 struct LyricLine: Identifiable, Sendable {
+    struct Word: Sendable {
+        let time: TimeInterval
+        /// With its trailing space, so the words join back into the line.
+        let text: String
+    }
+
     let id: Int
     let time: TimeInterval
     /// Empty = a pause in the singing, shown as "…".
     let text: String
+    /// Word-by-word timing (karaoke), when the lyrics have it; nil = light the whole line at once.
+    var words: [Word]? = nil
+    /// When the last word ends, if the lyrics say so.
+    var wordsEnd: TimeInterval? = nil
 }
 
 /// Timed lines (LRCLIB) or plain text (the song file's own tags, or LRCLIB's plain lyrics).
@@ -17,6 +27,8 @@ struct Lyrics: Sendable {
     let text: String?
     let online: Bool
     var synced: Bool { text == nil }
+    /// Has word-by-word timing somewhere.
+    var karaoke: Bool { lines.contains { $0.words != nil } }
 
     /// `online` false = timed lyrics from inside the song file itself (no LRCLIB credit).
     init?(synced lrc: String, key: String, online: Bool = true) {
@@ -31,7 +43,7 @@ struct Lyrics: Sendable {
                 let next = parsed[(n + 1)...].first?.time ?? .infinity
                 guard next - p.time >= 4, lines.last.map({ !$0.text.isEmpty }) ?? false else { continue }
             }
-            lines.append(LyricLine(id: lines.count, time: p.time, text: p.text))
+            lines.append(LyricLine(id: lines.count, time: p.time, text: p.text, words: p.words, wordsEnd: p.end))
         }
         self.key = key + (online ? "|s" : "|e")
         self.lines = lines
@@ -59,9 +71,12 @@ struct Lyrics: Sendable {
         return lo - 1
     }
 
-    /// "[01:02.34]Text" lines. Several stamps on one line repeat it; tags like [ar:…] and word stamps <…> are skipped.
-    private static func parse(_ lrc: String) -> [(time: TimeInterval, text: String)] {
-        var out: [(time: TimeInterval, text: String)] = []
+    private typealias Parsed = (time: TimeInterval, text: String, words: [LyricLine.Word]?, end: TimeInterval?)
+
+    /// "[01:02.34]Text" lines. Several stamps on one line repeat it; tags like [ar:…] are skipped.
+    /// Word stamps ("<01:02.61>word", enhanced LRC) become the line's karaoke timing.
+    private static func parse(_ lrc: String) -> [Parsed] {
+        var out: [Parsed] = []
         for raw in lrc.split(whereSeparator: \.isNewline) {
             var rest = raw[...]
             var times: [TimeInterval] = []
@@ -71,14 +86,49 @@ struct Lyrics: Sendable {
                 rest = rest[rest.index(after: close)...]
             }
             guard !times.isEmpty else { continue }
-            var text = String(rest)
-            if text.contains("<") {
-                text = text.replacingOccurrences(of: "<\\d+:\\d+(?:[.,]\\d+)?>", with: "", options: .regularExpression)
+            let (text, words, end) = rest.contains("<") ? wordTimed(String(rest), lineStart: times[0])
+                                                        : (rest.trimmingCharacters(in: .whitespaces), nil, nil)
+            for t in times {
+                // A repeated line (several stamps) shifts its word times along with it.
+                let shift = t - times[0]
+                out.append((time: t, text: text,
+                            words: words?.map { LyricLine.Word(time: $0.time + shift, text: $0.text) },
+                            end: end.map { $0 + shift }))
             }
-            text = text.trimmingCharacters(in: .whitespaces)
-            for t in times { out.append((time: t, text: text)) }
         }
         return out.sorted { $0.time < $1.time }
+    }
+
+    /// Splits "<00:12.00>I'm <00:12.40>on <00:12.70>my <00:13.10>way <00:13.80>" into timed words.
+    /// Text before the first stamp starts with the line; a stamp with no word after it marks where the line ends.
+    private static func wordTimed(_ s: String, lineStart: TimeInterval) -> (String, [LyricLine.Word]?, TimeInterval?) {
+        var words: [LyricLine.Word] = []
+        var end: TimeInterval?
+        var t = lineStart
+        var from = s.startIndex
+        func take(_ chunk: Substring) {
+            guard !chunk.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+            words.append(LyricLine.Word(time: t, text: String(chunk)))
+            end = nil
+        }
+        // Only real time stamps count; any other "<" stays part of the text.
+        for m in s.matches(of: #/<(\d+(?::\d+){1,2}(?:[.,]\d+)?)>/#) {
+            guard let st = stamp(m.output.1) else { continue }
+            take(s[from..<m.range.lowerBound])
+            t = st
+            end = st
+            from = m.range.upperBound
+        }
+        take(s[from...])
+        // Tidy spacing: one space between words, none at the end.
+        var tidy: [LyricLine.Word] = []
+        for (i, w) in words.enumerated() {
+            let core = w.text.trimmingCharacters(in: .whitespaces)
+            let spaced = i + 1 < words.count && (w.text.last == " " || words[i + 1].text.first == " ") ? core + " " : core
+            tidy.append(LyricLine.Word(time: w.time, text: spaced))
+        }
+        let text = tidy.map(\.text).joined().trimmingCharacters(in: .whitespaces)
+        return (text, tidy.count > 1 ? tidy : nil, end)
     }
 
     private static func stamp(_ s: Substring) -> TimeInterval? {
@@ -183,7 +233,7 @@ enum LyricsStore {
         c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let url = c.url else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 12)
-        req.setValue("Pulse/1.0 (iOS music player)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Aura/3.0 (iOS music player)", forHTTPHeaderField: "User-Agent")
         guard let r = try? await URLSession.shared.data(for: req),
               (r.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return try? JSONDecoder().decode([Record].self, from: r.0)
@@ -307,13 +357,17 @@ struct LyricsView: View {
             if line.text.isEmpty {
                 PauseDots(start: line.time, end: end, size: size, on: on)
                     .accessibilityHidden(true)
+            } else if let words = line.words, line.id == active {
+                KaraokeLine(words: words, end: line.wordsEnd ?? end, size: size)
+                    .accessibilityLabel(line.text)
             } else {
                 Text(line.text).font(.system(size: size, weight: .bold))
             }
         }
         .foregroundStyle(.white.opacity(on ? 1 : 0.32))
         .blur(radius: following && !on ? away * 0.8 : 0)
-        .scaleEffect(on ? 1 : 0.97, anchor: .leading)
+        // The dots don't take part in the line's grow-in: that read as a bounce when a pause starts.
+        .scaleEffect(on || line.text.isEmpty ? 1 : 0.97, anchor: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 12)
         .contentShape(.rect)
@@ -385,32 +439,63 @@ struct LyricsView: View {
     }
 }
 
-/// Apple Music style music-only dots: they fill one by one over the pause, breathe, and pop away as singing starts.
+/// The line being sung, word by word: sung words bright with a soft glow, the word being sung fades in as it's sung,
+/// the rest still dim. Only the active line runs this (30 updates a second, none while paused).
+private struct KaraokeLine: View {
+    @Environment(Player.self) private var player
+    let words: [LyricLine.Word]
+    let end: TimeInterval
+    let size: CGFloat
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !player.isPlaying)) { _ in
+            let now = player.time + 0.1
+            words.indices.reduce(Text("")) { (line: Text, i: Int) -> Text in
+                let w = words[i]
+                let wordEnd = min(i + 1 < words.count ? words[i + 1].time : end, w.time + 1.5)
+                let f = min(max((now - w.time) / max(wordEnd - w.time, 0.15), 0), 1)
+                return Text("\(line)\(Text(w.text).foregroundStyle(.white.opacity(0.32 + 0.68 * f)))")
+            }
+            .font(.system(size: size, weight: .bold))
+            .shadow(color: .white.opacity(0.35), radius: 8)
+        }
+    }
+}
+
+/// Apple Music style music-only dots: they light up one after another over the pause, each growing a little and
+/// starting to glow as it fills, then all three ease out together just before the singing comes back. No bounce.
 private struct PauseDots: View {
     @Environment(Player.self) private var player
     let start: TimeInterval, end: TimeInterval, size: CGFloat, on: Bool
 
+    private static func ease(_ x: Double) -> Double { let c = min(max(x, 0), 1); return c * c * (3 - 2 * c) }
+
     var body: some View {
-        TimelineView(.animation(paused: !(on && player.isPlaying))) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !(on && player.isPlaying))) { ctx in
             let now = on ? player.time : start
-            // Lyrics light the next line 0.2 s early, so finish by then.
+            // Lyrics light the next line 0.2 s early, so be gone by then.
             let stop = end - 0.2
-            let length = max(stop - start, 0.5)
-            let fill = end.isFinite ? min(max((now - start) / (length - 0.45), 0), 1) : 0
-            let pop = end.isFinite ? min(max((now - (stop - 0.45)) / 0.45, 0), 1) : 0
-            let breathe = on ? 1 + 0.07 * sin(ctx.date.timeIntervalSinceReferenceDate * .pi / 1.2) : 1
-            let popScale = pop < 0.4 ? 1 + 0.3 * pop : 1.12 * (1 - (pop - 0.4) / 0.6)
-            HStack(spacing: size * 0.32) {
+            let out = 0.6
+            let length = max(stop - start - out, 0.3)
+            let fill = end.isFinite ? (now - start) / length : 0
+            let leave = end.isFinite ? Self.ease((now - (stop - out)) / out) : 0
+            // A slow, shallow breath while waiting, so a long intro doesn't look frozen.
+            let breath = on ? 1 + 0.035 * sin(ctx.date.timeIntervalSinceReferenceDate * .pi / 1.6) : 1
+            let d = size * 0.4
+            HStack(spacing: size * 0.34) {
                 ForEach(0..<3, id: \.self) { k in
-                    let f = min(max(fill * 3 - Double(k), 0), 1)
+                    let f = on ? Self.ease(fill * 3 - Double(k)) : 0
                     Circle()
-                        .fill(.white.opacity(on ? 0.3 + 0.7 * f : 0.3))
-                        .frame(width: size * 0.42, height: size * 0.42)
+                        .fill(.white)
+                        .frame(width: d, height: d)
+                        .scaleEffect(0.82 + 0.3 * f)
+                        .opacity(0.25 + 0.75 * f)
+                        .shadow(color: .white.opacity(0.75 * f), radius: 1 + 9 * f)
                 }
             }
-            .scaleEffect(breathe * popScale, anchor: .leading)
-            // Once sung past, they stay popped instead of coming back dim.
-            .opacity(on ? 1 - max(pop - 0.4, 0) / 0.6 : (end.isFinite && player.time >= stop ? 0 : 1))
+            .scaleEffect(breath * (1 - 0.35 * leave), anchor: .leading)
+            // Once sung past, they stay gone instead of coming back dim.
+            .opacity(on ? 1 - leave : (end.isFinite && player.time >= stop ? 0 : 0.7))
             .frame(height: size * 1.2)
         }
         // A seek while paused doesn't tick the (paused) timeline: rebuild once so dots that were already sung disappear.

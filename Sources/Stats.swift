@@ -9,6 +9,7 @@ struct StatsView: View {
     @Environment(Player.self) private var player
     @State private var confirmReset = false
     @State private var songInfo: Track?
+    @State private var showWrapped = false
 
     var body: some View {
         let s = player.stats
@@ -23,6 +24,7 @@ struct StatsView: View {
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Listening Stats")
         .sheet(item: $songInfo) { SongStatsView(track: $0) }
+        .fullScreenCover(isPresented: $showWrapped) { WrappedView().environment(player) }
         // Count the song that's playing right now too.
         .onAppear { player.logListening() }
     }
@@ -57,6 +59,9 @@ struct StatsView: View {
         }
 
         return VStack(alignment: .leading, spacing: 28) {
+            Button { showWrapped = true } label: { WrappedBanner() }
+                .buttonStyle(.plain)
+
             StatsHero(seconds: s.seconds, since: s.since, week: week, average: weekTotal / avgDays,
                       change: lastWeek >= 60 ? (weekTotal - lastWeek) / lastWeek : nil)
 
@@ -254,6 +259,31 @@ struct StatsView: View {
 // MARK: - Pieces
 
 /// Lifetime total and this week's bars on the same pink-to-purple card as Settings' Your Listening.
+/// The way into Wrapped, at the top of Listening Stats.
+private struct WrappedBanner: View {
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 22, weight: .bold))
+                .frame(width: 46, height: 46)
+                .background(.white.opacity(0.2), in: .circle)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Your Wrapped").font(.title3.weight(.heavy))
+                Text("Your top songs, artists and habits as a story").font(.subheadline).opacity(0.85)
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "play.fill").font(.headline)
+        }
+        .foregroundStyle(.white)
+        .padding(18)
+        .background(LinearGradient(colors: [Color(red: 0.42, green: 0.11, blue: 0.6), Color(red: 1, green: 0.18, blue: 0.47),
+                                            Color(red: 1, green: 0.55, blue: 0.1)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: .rect(cornerRadius: 24, style: .continuous))
+        .contentShape(.rect)
+    }
+}
+
 private struct StatsHero: View {
     let seconds: Double
     let since: Date
@@ -410,7 +440,7 @@ private struct Trophy: Identifiable {
         Trophy(hours: 1_000, title: "Ultimate Listener",
                note: "A thousand hours. You know every lyric by heart.",
                icon: "trophy.fill", colors: [.yellow, .orange]),
-        Trophy(hours: 2_000, title: "Pulse Addict",
+        Trophy(hours: 2_000, title: "Aura Addict",
                note: "Two thousand hours. Silence never stood a chance.",
                icon: "bolt.fill", colors: [.purple, .indigo]),
         Trophy(hours: 10_000, title: "Living Legend",

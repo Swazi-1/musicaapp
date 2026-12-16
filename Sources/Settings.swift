@@ -75,7 +75,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(CardPressStyle())
                             .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .json,
-                                          defaultFilename: "Pulse Listening Stats \(Date.now.formatted(.iso8601.year().month().day())).json") { r in
+                                          defaultFilename: "Aura Listening Stats \(Date.now.formatted(.iso8601.year().month().day())).json") { r in
                                 if case .success = r { Haptic.success() }
                             }
 
@@ -123,7 +123,7 @@ struct SettingsView: View {
                                 pendingImport = nil
                             }
                         } else if importFailed {
-                            Label("That file isn't a Pulse listening stats export.", systemImage: "exclamationmark.triangle.fill")
+                            Label("That file isn't a listening stats export.", systemImage: "exclamationmark.triangle.fill")
                                 .font(.footnote)
                                 .foregroundStyle(.red)
                                 .padding(.horizontal, 4)
@@ -765,14 +765,14 @@ private struct FavoriteSongRow: View {
 private struct AboutFooter: View {
     var body: some View {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "2.5.0"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "3.0.0"
         VStack(spacing: 8) {
             Image("AppLogo")
                 .resizable()
                 .frame(width: 56, height: 56)
                 .clipShape(.rect(cornerRadius: 13, style: .continuous))
                 .accessibilityHidden(true)
-            Text("Pulse").font(.headline)
+            Text("Aura").font(.headline)
             Text("Version \(version)").font(.footnote).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
@@ -887,7 +887,7 @@ private struct StorageHero: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label("Used by Pulse", systemImage: "internaldrive.fill")
+            Label("Used by Aura", systemImage: "internaldrive.fill")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.85))
             Text(total.formatted(.byteCount(style: .file)))

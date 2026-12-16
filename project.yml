@@ -23,7 +23,7 @@ targets:
     info:
       path: Sources/Info.plist
       properties:
-        CFBundleDisplayName: Pulse
+        CFBundleDisplayName: Aura
         ITSAppUsesNonExemptEncryption: false
         # XcodeGen writes "1.0" / "1" here unless told: use the build settings below.
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
@@ -40,8 +40,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.musicplayer
-        MARKETING_VERSION: "2.5.0"
-        CURRENT_PROJECT_VERSION: "10"
+        MARKETING_VERSION: "3.0.0"
+        CURRENT_PROJECT_VERSION: "11"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
