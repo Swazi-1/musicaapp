@@ -1687,7 +1687,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         sleepTask = nil
         sleepAfterSong = false
         sleepEnd = nil
-        audio?.volume = 1
+        // Back to full (a cancelled timer may be mid fade-out), but not during a crossfade: that jumped the incoming
+        // song straight to full volume while the old one was still fading.
+        if fadingOut == nil { audio?.volume = 1 }
         defer { replan() }
         guard let m = minutes else { return }
         let total = Double(m * 60)

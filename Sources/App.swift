@@ -296,6 +296,7 @@ enum EmptyKind { case library, favorites, search }
 /// The search field at the top of the song list. A list row (not the bar's search), so it scrolls with the songs;
 /// Cancel appears while typing, like Apple Music.
 struct LibrarySearchField: View {
+    @Environment(Player.self) private var player
     @Binding var text: String
     @FocusState private var focused: Bool
 
@@ -332,6 +333,8 @@ struct LibrarySearchField: View {
             }
         }
         .animation(.snappy, value: focused)
+        // Picking a result (or Play / Shuffle) puts the keyboard away, like Apple Music; the results stay.
+        .onChange(of: player.current) { focused = false }
     }
 }
 
