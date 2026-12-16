@@ -456,8 +456,10 @@ struct LyricsView: View {
             if line.text.isEmpty {
                 PauseDots(start: line.time, end: end, size: size, on: on)
                     .accessibilityHidden(true)
-            } else if let words = line.words, line.id == active {
-                KaraokeLine(words: words, end: line.wordsEnd ?? end, size: size)
+            } else if let words = line.words {
+                // Always laid out word by word (sung or not), so the line wraps the same before and while it's sung.
+                KaraokeLine(words: words, end: line.wordsEnd ?? end, size: size, active: line.id == active)
+                    .accessibilityElement(children: .ignore)
                     .accessibilityLabel(line.text)
             } else {
                 Text(line.text).font(.system(size: size, weight: .bold))
@@ -495,7 +497,7 @@ struct LyricsView: View {
         var first = true
         while !Task.isCancelled {
             // A hair early, so the line lights up as it's sung rather than just after.
-            let now = player.time + 0.2
+            let now = player.lyricsTime + 0.15
             let i = l.index(at: now)
             let keep = i > 0 && !l.lines[i - 1].text.isEmpty && now < l.lines[i - 1].time + Self.minLit ? i - 1 : -1
             if i != active || keep != held {
@@ -529,27 +531,119 @@ struct LyricsView: View {
     }
 }
 
-/// The line being sung, word by word: sung words bright with a soft glow, the word being sung fades in as it's sung,
-/// the rest still dim. Only the active line runs this (30 updates a second, none while paused).
+/// A karaoke line, Apple Music style: each word lights up with a soft left-to-right wipe exactly while it's sung and
+/// rises a touch; words not sung yet stay dim. No glow. Only the line being sung animates (every frame, none while
+/// paused); the others are plain words in the same layout.
 private struct KaraokeLine: View {
     @Environment(Player.self) private var player
     let words: [LyricLine.Word]
     let end: TimeInterval
     let size: CGFloat
+    let active: Bool
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !player.isPlaying)) { _ in
-            let now = player.time + 0.1
-            words.indices.reduce(Text("")) { (line: Text, i: Int) -> Text in
-                let w = words[i]
-                let wordEnd = min(i + 1 < words.count ? words[i + 1].time : end, w.time + 1.5)
-                let f = min(max((now - w.time) / max(wordEnd - w.time, 0.15), 0), 1)
-                return Text("\(line)\(Text(w.text).foregroundStyle(.white.opacity(0.32 + 0.68 * f)))")
+        if active {
+            TimelineView(.animation(paused: !player.isPlaying)) { _ in
+                flow(now: player.lyricsTime)
             }
-            .font(.system(size: size, weight: .bold))
-            .shadow(color: .white.opacity(0.35), radius: 8)
+        } else {
+            flow(now: nil)
         }
     }
+
+    private func flow(now: TimeInterval?) -> some View {
+        WordFlow(space: size * 0.26, lineSpacing: size * 0.12, gaps: words.map { $0.text.last == " " }) {
+            ForEach(words.indices, id: \.self) { i in
+                let text = words[i].text.trimmingCharacters(in: .whitespaces)
+                if let now {
+                    KaraokeWord(text: text, size: size, progress: progress(i, now))
+                } else {
+                    Text(text).font(.system(size: size, weight: .bold))
+                }
+            }
+        }
+    }
+
+    /// 0 before the word starts, 1 once it's done. A word lasts until the next one starts (the last one until the
+    /// line ends), capped so a word before a long pause doesn't crawl.
+    private func progress(_ i: Int, _ now: TimeInterval) -> Double {
+        let start = words[i].time
+        let next = i + 1 < words.count ? words[i + 1].time : end
+        let length = min(max(next - start, 0.12), 1.6)
+        return min(max((now - start) / length, 0), 1)
+    }
+}
+
+/// One word: dim, with the bright copy wiped in over it from the left as it's sung.
+private struct KaraokeWord: View {
+    let text: String
+    let size: CGFloat
+    let progress: Double
+
+    var body: some View {
+        let soft = 0.35
+        let lead = progress * (1 + soft)
+        let rise = progress * progress * (3 - 2 * progress)
+        Text(text)
+            .font(.system(size: size, weight: .bold))
+            .foregroundStyle(.white.opacity(0.35))
+            .overlay {
+                Text(text)
+                    .font(.system(size: size, weight: .bold))
+                    .foregroundStyle(.white)
+                    .mask {
+                        LinearGradient(stops: [.init(color: .black, location: 0),
+                                               .init(color: .black, location: min(max(lead - soft, 0), 1)),
+                                               .init(color: .clear, location: min(max(lead, 0), 1)),
+                                               .init(color: .clear, location: 1)],
+                                       startPoint: .leading, endPoint: .trailing)
+                    }
+            }
+            .offset(y: -size * 0.05 * rise)
+    }
+}
+
+/// Lays words out like a paragraph: left to right, wrapping to a new line when the next word doesn't fit.
+private struct WordFlow: Layout {
+    let space: CGFloat
+    let lineSpacing: CGFloat
+    /// Whether a space follows word i (parts of one word, like "Ba" "by", sit together).
+    let gaps: [Bool]
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(proposal.width ?? .infinity, subviews).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let spots = arrange(bounds.width, subviews).spots
+        for (i, p) in spots.enumerated() {
+            subviews[i].place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: .unspecified)
+        }
+    }
+
+    private func arrange(_ width: CGFloat, _ subviews: Subviews) -> (spots: [CGPoint], size: CGSize) {
+        var spots: [CGPoint] = []
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, widest: CGFloat = 0
+        for (i, v) in subviews.enumerated() {
+            let s = v.sizeThatFits(.unspecified)
+            let glued = i > 0 && !(gaps[safe: i - 1] ?? true)
+            if x > 0, x + s.width > width, !glued {
+                y += rowHeight + lineSpacing
+                x = 0
+                rowHeight = 0
+            }
+            spots.append(CGPoint(x: x, y: y))
+            x += s.width
+            widest = max(widest, x)
+            if gaps[safe: i] ?? true { x += space }
+            rowHeight = max(rowHeight, s.height)
+        }
+        return (spots, CGSize(width: min(widest, width), height: y + rowHeight))
+    }
+}
+
+private extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }
 
 /// Apple Music style music-only dots: they light up one after another over the pause, each growing a little and
@@ -562,7 +656,7 @@ private struct PauseDots: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !(on && player.isPlaying))) { ctx in
-            let now = on ? player.time : start
+            let now = on ? player.lyricsTime : start
             // Lyrics light the next line 0.2 s early, so be gone by then.
             let stop = end - 0.2
             let out = 0.6
@@ -585,7 +679,7 @@ private struct PauseDots: View {
             }
             .scaleEffect(breath * (1 - 0.35 * leave), anchor: .leading)
             // Once sung past, they stay gone instead of coming back dim.
-            .opacity(on ? 1 - leave : (end.isFinite && player.time >= stop ? 0 : 0.7))
+            .opacity(on ? 1 - leave : (end.isFinite && player.lyricsTime >= stop ? 0 : 0.7))
             .frame(height: size * 1.2)
         }
         // A seek while paused doesn't tick the (paused) timeline: rebuild once so dots that were already sung disappear.

@@ -62,11 +62,11 @@ struct RootView: View {
     @Environment(Player.self) private var player
     @Environment(\.scenePhase) private var phase
     @State private var showNow = false
-    /// The mini player steps aside while the keyboard is up (searching), so it doesn't squeeze in above it.
+    /// While the keyboard is up (searching) the mini player sits a bit higher, so it isn't squeezed against it.
     @State private var keyboard = false
 
     var body: some View {
-        let playing = player.current != nil && !keyboard
+        let playing = player.current != nil
         NavigationStack {
             LibraryView()
                 .environment(\.fullPlayerOpen, showNow)
@@ -91,7 +91,7 @@ struct RootView: View {
                             .glassEffect(.regular.interactive(), in: .capsule)
                             .padding(.horizontal, 14)
                             .padding(.top, 8)
-                            .padding(.bottom, 2)
+                            .padding(.bottom, keyboard ? 12 : 2)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -237,14 +237,24 @@ struct LibraryView: View {
 
     var body: some View {
         let list = songs
-        SongList(tracks: list, empty: emptyKind)
+        SongList(tracks: list, empty: emptyKind, query: player.tracks.isEmpty ? nil : $query)
             .navigationTitle("Songs")
             // Small title in the bar, between ⚙ and the buttons: more room for search and songs.
             .navigationBarTitleDisplayMode(.inline)
-            .navigationSubtitle(list.isEmpty ? "" : list.count == 1 ? "1 song" : "\(list.count) songs")
-            // Pull down to show it, like Mail and Settings.
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Songs, artists")
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 1) {
+                        Text("Songs").font(.subheadline.weight(.semibold))
+                        if !list.isEmpty {
+                            Text(list.count == 1 ? "1 song" : "\(list.count) songs")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .contentTransition(.numericText())
+                        }
+                    }
+                    .padding(.top, 2)
+                    .animation(.snappy, value: list.count)
+                }
                 ToolbarItem(placement: .topBarLeading) {
                     // White like Apple Music's bar icons; only + keeps the accent color.
                     Button("Settings", systemImage: "gearshape") { showSettings = true }
@@ -283,6 +293,48 @@ struct LibraryView: View {
 
 enum EmptyKind { case library, favorites, search }
 
+/// The search field at the top of the song list. A list row (not the bar's search), so it scrolls with the songs;
+/// Cancel appears while typing, like Apple Music.
+struct LibrarySearchField: View {
+    @Binding var text: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Songs, artists", text: $text)
+                    .focused($focused)
+                    .submitLabel(.search)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                if !text.isEmpty {
+                    Button("Clear", systemImage: "xmark.circle.fill") { text = "" }
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 42)
+            .background(Color(.tertiarySystemFill), in: .capsule)
+            .contentShape(.capsule)
+            .onTapGesture { focused = true }
+
+            if focused {
+                Button("Cancel") {
+                    text = ""
+                    focused = false
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.pulse)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy, value: focused)
+    }
+}
+
 /// Remembers the last sort so it isn't redone on every redraw (each key typed in search, each sheet opening).
 final class SortCache {
     private var source: [Track] = []
@@ -312,9 +364,16 @@ struct SongList: View {
     @Environment(Player.self) private var player
     let tracks: [Track]
     let empty: EmptyKind
+    /// The search text; the field is the list's first row, so it scrolls away with Play and Shuffle.
+    var query: Binding<String>? = nil
 
     var body: some View {
         List {
+            if let query {
+                LibrarySearchField(text: query)
+                    .listRowInsets(EdgeInsets(top: 2, leading: 20, bottom: 12, trailing: 20))
+                    .listRowSeparator(.hidden)
+            }
             // Apple Music's Play / Shuffle buttons. They play exactly the songs shown (favorites only, search, sort).
             if !tracks.isEmpty {
                 HStack(spacing: 16) {
@@ -361,6 +420,8 @@ struct SongList: View {
             }
         }
         .listStyle(.plain)
+        // Scrolling the songs closes the keyboard, like Apple Music.
+        .scrollDismissesKeyboard(.immediately)
         .refreshable {
             // A refresh that ends instantly makes the title and list jump while your finger is still pulling.
             // Keep the spinner up for a moment, like Apple's apps do.

@@ -481,6 +481,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     var time: TimeInterval { audio?.currentTime ?? 0 }
+    /// How long sound takes from the app to your ears: tiny on the speaker, ~0.15–0.3 s over Bluetooth.
+    @ObservationIgnored private(set) var outputLatency = AVAudioSession.sharedInstance().outputLatency
+    /// The position you're actually hearing. Lyrics follow this, so they don't run ahead on Bluetooth speakers.
+    var lyricsTime: TimeInterval { max(0, time - outputLatency) }
     var duration: TimeInterval { audio?.duration ?? 0 }
     var sleepActive: Bool { sleepEnd != nil || sleepAfterSong }
     var sleepStatus: String? {
@@ -1386,6 +1390,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             // own fade-out (its last 6 s) is running. A running timer used to keep the half volume until it ended.
             if sleepEnd.map({ $0.timeIntervalSinceNow > 6 }) ?? true { a.volume = 1 }
             a.play()
+            outputLatency = AVAudioSession.sharedInstance().outputLatency
             startPositionSaving()
             planGapless()
         } else {
@@ -1883,6 +1888,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         // Headphones unplugged or Bluetooth disconnected: pause instead of blasting the speaker.
         nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
+            // Another output (Bluetooth, AirPlay, the phone's speaker) has another delay.
+            let latency = AVAudioSession.sharedInstance().outputLatency
+            Task { @MainActor in self?.outputLatency = latency }
             let reason = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
             guard reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
             Task { @MainActor in self?.resume(false) }
