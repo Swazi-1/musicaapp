@@ -3,20 +3,10 @@ import SwiftUI
 // MARK: - Lyrics model
 
 struct LyricLine: Identifiable, Sendable {
-    struct Word: Sendable {
-        let time: TimeInterval
-        /// With its trailing space, so the words join back into the line.
-        let text: String
-    }
-
     let id: Int
     let time: TimeInterval
     /// Empty = a pause in the singing, shown as "…".
     let text: String
-    /// Word-by-word timing (karaoke), when the lyrics have it; nil = light the whole line at once.
-    var words: [Word]? = nil
-    /// When the last word ends, if the lyrics say so.
-    var wordsEnd: TimeInterval? = nil
 }
 
 /// Timed lines (LRCLIB) or plain text (the song file's own tags, or LRCLIB's plain lyrics).
@@ -27,8 +17,6 @@ struct Lyrics: Sendable {
     let text: String?
     let online: Bool
     var synced: Bool { text == nil }
-    /// Has word-by-word timing somewhere.
-    var karaoke: Bool { lines.contains { $0.words != nil } }
 
     /// `online` false = timed lyrics from inside the song file itself (no LRCLIB credit).
     init?(synced lrc: String, key: String, online: Bool = true) {
@@ -43,10 +31,9 @@ struct Lyrics: Sendable {
                 let next = parsed[(n + 1)...].first?.time ?? .infinity
                 guard next - p.time >= 4, lines.last.map({ !$0.text.isEmpty }) ?? false else { continue }
             }
-            lines.append(LyricLine(id: lines.count, time: p.time, text: p.text, words: p.words, wordsEnd: p.end))
+            lines.append(LyricLine(id: lines.count, time: p.time, text: p.text))
         }
-        // "w": a karaoke version replacing line-timed lyrics resets the view like a new song.
-        self.key = key + (online ? "|s" : "|e") + (lines.contains { $0.words != nil } ? "w" : "")
+        self.key = key + (online ? "|s" : "|e")
         self.lines = lines
         text = nil
         self.online = online
@@ -72,12 +59,10 @@ struct Lyrics: Sendable {
         return lo - 1
     }
 
-    private typealias Parsed = (time: TimeInterval, text: String, words: [LyricLine.Word]?, end: TimeInterval?)
-
     /// "[01:02.34]Text" lines. Several stamps on one line repeat it; tags like [ar:…] are skipped.
-    /// Word stamps ("<01:02.61>word", enhanced LRC) become the line's karaoke timing.
-    private static func parse(_ lrc: String) -> [Parsed] {
-        var out: [Parsed] = []
+    /// Word stamps ("<01:02.61>word", enhanced LRC) are dropped: lines light up whole, one at a time.
+    private static func parse(_ lrc: String) -> [(time: TimeInterval, text: String)] {
+        var out: [(time: TimeInterval, text: String)] = []
         for raw in lrc.split(whereSeparator: \.isNewline) {
             var rest = raw[...]
             var times: [TimeInterval] = []
@@ -87,49 +72,11 @@ struct Lyrics: Sendable {
                 rest = rest[rest.index(after: close)...]
             }
             guard !times.isEmpty else { continue }
-            let (text, words, end) = rest.contains("<") ? wordTimed(String(rest), lineStart: times[0])
-                                                        : (rest.trimmingCharacters(in: .whitespaces), nil, nil)
-            for t in times {
-                // A repeated line (several stamps) shifts its word times along with it.
-                let shift = t - times[0]
-                out.append((time: t, text: text,
-                            words: words?.map { LyricLine.Word(time: $0.time + shift, text: $0.text) },
-                            end: end.map { $0 + shift }))
-            }
+            let text = String(rest).replacing(#/<\d+(?::\d+){1,2}(?:[.,]\d+)?>/#, with: "")
+                .replacing(#/\s{2,}/#, with: " ").trimmingCharacters(in: .whitespaces)
+            out += times.map { (time: $0, text: text) }
         }
         return out.sorted { $0.time < $1.time }
-    }
-
-    /// Splits "<00:12.00>I'm <00:12.40>on <00:12.70>my <00:13.10>way <00:13.80>" into timed words.
-    /// Text before the first stamp starts with the line; a stamp with no word after it marks where the line ends.
-    private static func wordTimed(_ s: String, lineStart: TimeInterval) -> (String, [LyricLine.Word]?, TimeInterval?) {
-        var words: [LyricLine.Word] = []
-        var end: TimeInterval?
-        var t = lineStart
-        var from = s.startIndex
-        func take(_ chunk: Substring) {
-            guard !chunk.trimmingCharacters(in: .whitespaces).isEmpty else { return }
-            words.append(LyricLine.Word(time: t, text: String(chunk)))
-            end = nil
-        }
-        // Only real time stamps count; any other "<" stays part of the text.
-        for m in s.matches(of: #/<(\d+(?::\d+){1,2}(?:[.,]\d+)?)>/#) {
-            guard let st = stamp(m.output.1) else { continue }
-            take(s[from..<m.range.lowerBound])
-            t = st
-            end = st
-            from = m.range.upperBound
-        }
-        take(s[from...])
-        // Tidy spacing: one space between words, none at the end.
-        var tidy: [LyricLine.Word] = []
-        for (i, w) in words.enumerated() {
-            let core = w.text.trimmingCharacters(in: .whitespaces)
-            let spaced = i + 1 < words.count && (w.text.last == " " || words[i + 1].text.first == " ") ? core + " " : core
-            tidy.append(LyricLine.Word(time: w.time, text: spaced))
-        }
-        let text = tidy.map(\.text).joined().trimmingCharacters(in: .whitespaces)
-        return (text, tidy.count > 1 ? tidy : nil, end)
     }
 
     private static func stamp(_ s: Substring) -> TimeInterval? {
@@ -162,8 +109,6 @@ enum LyricsStore {
         var plain: String?
         var instrumental = false
         var checked = Date.now
-        /// 1 = asked since word timing (karaoke) is read from LRCLIB. Older saves (nil) are asked once more.
-        var v: Int? = 1
     }
 
     private struct Record: Decodable {
@@ -171,9 +116,6 @@ enum LyricsStore {
         let instrumental: Bool?
         let plainLyrics: String?
         let syncedLyrics: String?
-        /// LRCLIB's full lyrics file (YAML): the only place word timing lives. `syncedLyrics` is line timing only.
-        let lyricsfile: String?
-        let hasWordSync: Bool?
     }
 
     private static let dir: URL = {
@@ -224,107 +166,15 @@ enum LyricsStore {
             guard let found = await search(q) else { continue }
             asked = true
             if let (r, exact) = best(found, duration) {
-                // Word timing when there is some (turned into LRC with word stamps), else the usual line timing.
-                // Only for a version of the same length: another version's timing runs out of sync, and saved timed
-                // lyrics are never asked for again. Without a close match only the plain text is kept (asked again later).
-                let words = exact ? r.lyricsfile.flatMap(wordLRC) : nil
+                // Line timing only for a version of the same length: another version's timing runs out of sync, and saved
+                // timed lyrics are never asked for again. Without a close match only the plain text is kept (asked again later).
                 let synced = exact ? r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 } : nil
-                return Saved(synced: words ?? synced,
+                return Saved(synced: synced,
                              plain: r.plainLyrics.flatMap { $0.isEmpty ? nil : $0 },
                              instrumental: r.instrumental ?? false)
             }
         }
         return asked && !Task.isCancelled ? Saved() : nil
-    }
-
-    /// LRCLIB's Lyricsfile (YAML) → LRC with word stamps ("[00:12.00]<00:12.00>Hello <00:12.40>world<00:13.10>"),
-    /// or nil when it has no word timing. A small reader for exactly this file's shape: `lines`, each with
-    /// `text`/`start_ms`/`end_ms` and an optional `words` list of `text`/`start_ms`/`end_ms` (lists indented or not).
-    static func wordLRC(_ yaml: String) -> String? {
-        struct Word { var text = "", start: Int?, end: Int? }
-        struct Line { var text = "", start: Int?, end: Int?, words: [Word] = [] }
-        func scalar(_ v: Substring) -> String {
-            let t = v.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("\""), let s = try? JSONDecoder().decode(String.self, from: Data(t.utf8)) { return s }
-            if t.count >= 2, t.hasPrefix("'"), t.hasSuffix("'") {
-                return String(t.dropFirst().dropLast()).replacingOccurrences(of: "''", with: "'")
-            }
-            return t
-        }
-        var lines: [Line] = []
-        var inLines = false, inWords = false
-        var lineIndent = -1, wordsIndent = -1
-        for raw in yaml.split(whereSeparator: \.isNewline) {
-            let indent = raw.prefix { $0 == " " }.count
-            var body = raw.dropFirst(indent)
-            guard !body.isEmpty, body.first != "#" else { continue }
-            if !inLines {
-                if indent == 0, body.hasPrefix("lines:") { inLines = true }
-                continue
-            }
-            var keyIndent = indent
-            let item = body.hasPrefix("- ") || body == "-"
-            if item {
-                body = body.dropFirst(min(2, body.count))
-                keyIndent = indent + 2
-                if inWords, indent >= wordsIndent, indent != lineIndent, !lines.isEmpty {
-                    lines[lines.count - 1].words.append(Word())
-                } else if lineIndent < 0 || indent == lineIndent {
-                    lineIndent = indent
-                    lines.append(Line())
-                    inWords = false
-                    wordsIndent = -1
-                }
-            } else if indent == 0 {
-                break // the next top-level key (plain:, metadata:): lines are done
-            }
-            guard !lines.isEmpty, !body.isEmpty else { continue }
-            let key: Substring, value: Substring
-            if let r = body.firstRange(of: ": ") { key = body[..<r.lowerBound]; value = body[r.upperBound...] }
-            else if body.hasSuffix(":") { key = body.dropLast(); value = "" }
-            else { continue }
-            let n = lines.count - 1
-            if inWords, keyIndent > wordsIndent, !lines[n].words.isEmpty {
-                let w = lines[n].words.count - 1
-                switch key {
-                case "text": lines[n].words[w].text = scalar(value)
-                case "start_ms": lines[n].words[w].start = Int(scalar(value))
-                case "end_ms": lines[n].words[w].end = Int(scalar(value))
-                default: break
-                }
-            } else {
-                inWords = false
-                switch key {
-                case "words": inWords = true; wordsIndent = keyIndent
-                case "text": lines[n].text = scalar(value)
-                case "start_ms": lines[n].start = Int(scalar(value))
-                case "end_ms": lines[n].end = Int(scalar(value))
-                default: break
-                }
-            }
-        }
-        func stamp(_ ms: Int) -> String {
-            let m = ms / 60000, s = Double(ms % 60000) / 1000
-            return String(format: "%02d:%05.2f", m, s)
-        }
-        var out: [String] = []
-        var timedWords = false
-        for l in lines {
-            guard let start = l.start ?? l.words.first?.start else { continue }
-            var row = "[\(stamp(start))]"
-            if l.words.contains(where: { $0.start != nil }) {
-                timedWords = true
-                for w in l.words {
-                    if let ws = w.start { row += "<\(stamp(ws))>" }
-                    row += w.text
-                }
-                if let e = l.words.last?.end ?? l.end { row += "<\(stamp(e))>" }
-            } else {
-                row += l.words.isEmpty ? l.text : l.words.map(\.text).joined()
-            }
-            out.append(row)
-        }
-        return timedWords ? out.joined(separator: "\n") : nil
     }
 
     private static func search(_ items: [URLQueryItem]) async -> [Record]? {
@@ -357,11 +207,7 @@ enum LyricsStore {
             (exact && $0.syncedLyrics?.isEmpty == false) || $0.plainLyrics?.isEmpty == false || $0.instrumental == true
         }
         // Timed lyrics are worth a little length inaccuracy; a much closer plain-only match can still win.
-        // Word-synced versions win over line-synced ones of about the same length.
-        func score(_ r: Record) -> Double {
-            // Only a near-exact length earns the bonus: a version seconds longer (another intro) drifts out of time.
-            off(r) + (r.syncedLyrics?.isEmpty == false ? 0 : 2) - (r.hasWordSync == true && off(r) <= 1.5 ? 1 : 0)
-        }
+        func score(_ r: Record) -> Double { off(r) + (r.syncedLyrics?.isEmpty == false ? 0 : 2) }
         return usable.min { score($0) < score($1) }.map { ($0, exact) }
     }
 }
@@ -463,8 +309,6 @@ struct LyricsView: View {
             if line.text.isEmpty {
                 PauseDots(start: line.time, end: end, size: size, on: on)
                     .accessibilityHidden(true)
-            } else if let w = line.words, !w.isEmpty {
-                KaraokeLine(words: w, end: line.wordsEnd ?? end, size: size, active: on)
             } else {
                 Text(line.text).font(.system(size: size, weight: .bold))
             }
@@ -532,52 +376,6 @@ struct LyricsView: View {
             following = true
             if active >= 0 { proxy.scrollTo(active, anchor: Self.anchor) }
         }
-    }
-}
-
-/// A karaoke line: one Text (wraps exactly like the plain lines), each word turning bright as it's sung with a
-/// quick fade. Only the line being sung animates; the others are plain text.
-private struct KaraokeLine: View {
-    @Environment(Player.self) private var player
-    let words: [LyricLine.Word]
-    let end: TimeInterval
-    let size: CGFloat
-    let active: Bool
-    /// Every word is lit: the line stops redrawing until a seek or resume.
-    @State private var done = false
-
-    private struct Wake: Equatable { let seek: Int, playing: Bool }
-
-    var body: some View {
-        if active {
-            // 60 fps is plenty for a 0.18 s word fade; uncapped it redrew at 120 Hz on ProMotion screens.
-            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !player.isPlaying || done)) { _ in
-                line(player.lyricsTime)
-            }
-            .task(id: Wake(seek: player.seekCount, playing: player.isPlaying)) {
-                done = false
-                guard player.isPlaying else { return }
-                let wait = (words.last?.time ?? 0) + 0.2 - player.lyricsTime
-                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-                if !Task.isCancelled { done = true }
-            }
-            .id(player.seekCount)
-        } else {
-            Text(words.map(\.text).joined()).font(.system(size: size, weight: .bold))
-        }
-    }
-
-    /// One attributed string, each word with its own brightness. (Nesting styled Texts inside a localized
-    /// interpolation, as before, could draw the whole line empty.)
-    private func line(_ now: TimeInterval) -> Text {
-        var s = AttributedString()
-        for w in words {
-            var part = AttributedString(w.text)
-            let f = min(max((now - w.time) / 0.18, 0), 1)
-            part.foregroundColor = .white.opacity(0.35 + 0.65 * f)
-            s += part
-        }
-        return Text(s).font(.system(size: size, weight: .bold))
     }
 }
 
