@@ -16,6 +16,7 @@ struct SettingsView: View {
     @AppStorage("alwaysShuffle") private var alwaysShuffle = false
     @AppStorage("crossfade") private var crossfade = 0.0
     @AppStorage("haptics") private var haptics = true
+    @AppStorage("musicHaptics") private var musicHaptics = false
     @AppStorage("coverColor") private var coverColor = true
     @AppStorage("livingBackground") private var living = true
     @State private var storage: Int64?
@@ -36,6 +37,11 @@ struct SettingsView: View {
                         SettingsCard {
                             SettingsToggle(icon: "shuffle", colors: [.orange, .pink], title: "Always Shuffle",
                                            subtitle: "Every song you tap plays shuffled", isOn: $alwaysShuffle)
+                            if MusicHaptics.supported {
+                                CardDivider()
+                                SettingsToggle(icon: "iphone.radiowaves.left.and.right", colors: [.pink, .red], title: "Music Haptics",
+                                               subtitle: "Feel the beat, also with the screen off", isOn: $musicHaptics)
+                            }
                             CardDivider()
                             CrossfadeControl(seconds: $crossfade)
                         }

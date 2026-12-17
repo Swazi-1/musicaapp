@@ -64,6 +64,8 @@ struct RootView: View {
     @State private var showNow = false
     /// While the keyboard is up (searching) the mini player sits a bit higher, so it isn't squeezed against it.
     @State private var keyboard = false
+    @AppStorage("musicHaptics") private var musicHaptics = false
+    @AppStorage("musicHapticsPaused") private var hapticsPaused = false
 
     var body: some View {
         let playing = player.current != nil
@@ -119,6 +121,9 @@ struct RootView: View {
             }
             // Read here (not in the App), so picking another accent recolors everything at once.
             .tint(Color.pulse)
+            // The player keeps Music Haptics in step with the song; settings changes are passed on from here.
+            .onChange(of: musicHaptics) { player.syncHaptics() }
+            .onChange(of: hapticsPaused) { player.syncHaptics() }
             .onChange(of: phase) { _, p in
                 // Pick up songs that arrived while away (an "Open with" that was still copying).
                 if p == .active { Task { await player.reload() } }
@@ -371,10 +376,11 @@ struct SongList: View {
     var query: Binding<String>? = nil
 
     var body: some View {
+        let current = player.current
         List {
             if let query {
                 LibrarySearchField(text: query)
-                    .listRowInsets(EdgeInsets(top: 2, leading: 20, bottom: 12, trailing: 20))
+                    .listRowInsets(EdgeInsets(top: 14, leading: 20, bottom: 14, trailing: 20))
                     .listRowSeparator(.hidden)
             }
             // Apple Music's Play / Shuffle buttons. They play exactly the songs shown (favorites only, search, sort).
@@ -394,7 +400,7 @@ struct SongList: View {
                 .listRowSeparator(.hidden)
             }
             ForEach(tracks) { t in
-                TrackRow(track: t, list: tracks)
+                TrackRow(track: t, list: tracks, playing: t == current, favorite: player.isFavorite(t))
                     // Apple Music's 56 pt rows: 48 pt cover 20 pt from the edge, ⋯ 34 pt from the other edge.
                     .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 14))
                     .listRowSeparator(t.id == tracks.first?.id ? .hidden : .automatic, edges: .top)
@@ -523,18 +529,21 @@ struct TrackRow: View {
     let track: Track
     /// The list this row sits in: it's what plays after this song.
     var list: [Track]? = nil
+    /// Passed in (not read from the player here), so a song change redraws only the old and new playing rows.
+    var playing = false
+    var favorite = false
 
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: "star.fill")
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
-                .opacity(player.isFavorite(track) ? 1 : 0)
+                .opacity(favorite ? 1 : 0)
                 .frame(width: 12)
             Button { if !MenuGuard.swallowTap() { player.play(track, in: list) } } label: {
                 HStack(spacing: 12) {
                     ArtworkView(url: track.url, size: 48, radius: 5)
-                        .overlay { if player.current == track { PlayingBadge() } }
+                        .overlay { if playing { PlayingBadge() } }
                     // Title and artist sit close together, like Apple Music.
                     VStack(alignment: .leading, spacing: 0) {
                         Text(track.title).font(.body.leading(.tight)).foregroundStyle(.primary)
@@ -546,7 +555,7 @@ struct TrackRow: View {
                 .contentShape(.rect)
             }
             .buttonStyle(RowPressStyle())
-            .accessibilityValue(Text(player.current == track ? "Now Playing" : ""))
+            .accessibilityValue(Text(playing ? "Now Playing" : ""))
             Menu {
                 TrackActions(track: track)
             } label: {
@@ -712,8 +721,9 @@ struct NowPlayingView: View {
     @Binding var isPresented: Bool
     @AppStorage("coverColor") private var coverColor = true
     @AppStorage("livingBackground") private var living = true
+    @AppStorage("musicHaptics") private var musicHaptics = false
+    @AppStorage("musicHapticsPaused") private var hapticsPaused = false
     @State private var pane = PlayerPane.art
-    @State private var showSleep = false
     @State private var drag: CGFloat = 0
     @State private var closing = false
     @GestureState private var dragging = false
@@ -733,6 +743,27 @@ struct NowPlayingView: View {
                     .accessibilityLabel("Close Player")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { close() }
+                    .overlay(alignment: .trailing) {
+                        // Like Apple Music: shown while Music Haptics is on in Settings, tap to pause or resume them.
+                        if musicHaptics, MusicHaptics.supported {
+                            Button {
+                                if MenuGuard.swallowTap() { return }
+                                hapticsPaused.toggle()
+                                Haptic.select()
+                            } label: {
+                                Image(systemName: hapticsPaused ? "iphone" : "iphone.radiowaves.left.and.right")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(hapticsPaused ? 0.4 : 0.85))
+                                    .contentTransition(.symbolEffect(.replace))
+                                    .frame(width: 44, height: 32)
+                                    .contentShape(.rect)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 16)
+                            .accessibilityLabel("Music Haptics")
+                            .accessibilityValue(hapticsPaused ? "Off" : "On")
+                        }
+                    }
                 if pane == .art {
                     Spacer(minLength: 16)
                     coverSlot.padding(.horizontal, 30)
@@ -892,13 +923,6 @@ struct NowPlayingView: View {
             }
             .lineLimit(1)
             Spacer(minLength: 0)
-            if player.sleepActive {
-                Button("Sleep Timer", systemImage: "moon.zzz.fill") { if !MenuGuard.swallowTap() { showSleep = true } }
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.6))
-                    .frame(width: 28, height: 32)
-                    .transition(.scale.combined(with: .opacity))
-            }
             if let t = player.current {
                 let fav = player.isFavorite(t)
                 Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.fill" : "star") {
@@ -915,10 +939,6 @@ struct NowPlayingView: View {
                 Menu {
                     Section {
                         ShareLink(item: t.url) { Label("Share Song", systemImage: "square.and.arrow.up") }
-                        Button { showSleep = true } label: {
-                            Label("Sleep Timer", systemImage: "moon.zzz")
-                            if let s = player.sleepStatus { Text(s) }
-                        }
                     }
                     Section { DeleteSongButton(track: t) }
                 } label: {
@@ -928,24 +948,11 @@ struct NowPlayingView: View {
                 }
                 .menuOrder(.fixed)
                 .tint(.primary)
-                // Pops up from the ⋯ button, not from the middle of the cover.
-                .confirmationDialog("Sleep Timer", isPresented: $showSleep, titleVisibility: .visible) {
-                    ForEach([15, 30, 45, 60], id: \.self) { m in
-                        Button(m == 60 ? "1 Hour" : "\(m) Minutes") { player.setSleepTimer(minutes: m); Haptic.success() }
-                    }
-                    Button("End of Song") { player.sleepAtEndOfSong(); Haptic.success() }
-                    if player.sleepActive {
-                        Button("Turn Off Timer", role: .destructive) { player.setSleepTimer(minutes: nil); Haptic.tap() }
-                    }
-                } message: {
-                    Text(player.sleepStatus ?? "The music fades out, then pauses.")
-                }
             }
         }
         .labelStyle(.iconOnly)
         .font(.title3)
         .buttonStyle(.plain)
-        .animation(.snappy, value: player.sleepActive)
     }
 
     /// Sized like Apple Music's (a bit smaller than before).

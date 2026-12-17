@@ -223,10 +223,13 @@ enum LyricsStore {
             if Task.isCancelled { return nil }
             guard let found = await search(q) else { continue }
             asked = true
-            if let r = best(found, duration) {
+            if let (r, exact) = best(found, duration) {
                 // Word timing when there is some (turned into LRC with word stamps), else the usual line timing.
-                let words = r.lyricsfile.flatMap(wordLRC)
-                return Saved(synced: words ?? r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 },
+                // Only for a version of the same length: another version's timing runs out of sync, and saved timed
+                // lyrics are never asked for again. Without a close match only the plain text is kept (asked again later).
+                let words = exact ? r.lyricsfile.flatMap(wordLRC) : nil
+                let synced = exact ? r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 } : nil
+                return Saved(synced: words ?? synced,
                              plain: r.plainLyrics.flatMap { $0.isEmpty ? nil : $0 },
                              instrumental: r.instrumental ?? false)
             }
@@ -338,7 +341,8 @@ enum LyricsStore {
     }
 
     /// Same song = length within 5 s (another version is timed differently). Timed lyrics first, closest length first.
-    private static func best(_ found: [Record], _ duration: TimeInterval) -> Record? {
+    /// `exact`: the length matches, so its timing can be trusted.
+    private static func best(_ found: [Record], _ duration: TimeInterval) -> (Record, exact: Bool)? {
         // A record without a length isn't an exact match (that used to let a wrong version win over the right one).
         func off(_ r: Record) -> Double {
             guard duration > 0, let d = r.duration else { return duration > 0 ? 6 : 0 }
@@ -346,9 +350,11 @@ enum LyricsStore {
         }
         // Close lengths only; if nothing is close, still try what LRCLIB has (better than showing nothing).
         let near = found.filter { off($0) <= 5 }
-        let pool = near.isEmpty ? found : near
+        let exact = !near.isEmpty
+        let pool = exact ? near : found
+        // No close length: only plain text (or instrumental) is worth taking, timing from another version isn't.
         let usable = pool.filter {
-            $0.syncedLyrics?.isEmpty == false || $0.plainLyrics?.isEmpty == false || $0.instrumental == true
+            (exact && $0.syncedLyrics?.isEmpty == false) || $0.plainLyrics?.isEmpty == false || $0.instrumental == true
         }
         // Timed lyrics are worth a little length inaccuracy; a much closer plain-only match can still win.
         // Word-synced versions win over line-synced ones of about the same length.
@@ -356,7 +362,7 @@ enum LyricsStore {
             // Only a near-exact length earns the bonus: a version seconds longer (another intro) drifts out of time.
             off(r) + (r.syncedLyrics?.isEmpty == false ? 0 : 2) - (r.hasWordSync == true && off(r) <= 1.5 ? 1 : 0)
         }
-        return usable.min { score($0) < score($1) }
+        return usable.min { score($0) < score($1) }.map { ($0, exact) }
     }
 }
 
@@ -457,6 +463,8 @@ struct LyricsView: View {
             if line.text.isEmpty {
                 PauseDots(start: line.time, end: end, size: size, on: on)
                     .accessibilityHidden(true)
+            } else if let w = line.words, !w.isEmpty {
+                KaraokeLine(words: w, end: line.wordsEnd ?? end, size: size, active: on)
             } else {
                 Text(line.text).font(.system(size: size, weight: .bold))
             }
@@ -535,11 +543,23 @@ private struct KaraokeLine: View {
     let end: TimeInterval
     let size: CGFloat
     let active: Bool
+    /// Every word is lit: the line stops redrawing until a seek or resume.
+    @State private var done = false
+
+    private struct Wake: Equatable { let seek: Int, playing: Bool }
 
     var body: some View {
         if active {
-            TimelineView(.animation(paused: !player.isPlaying)) { _ in
+            // 60 fps is plenty for a 0.18 s word fade; uncapped it redrew at 120 Hz on ProMotion screens.
+            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !player.isPlaying || done)) { _ in
                 line(player.lyricsTime)
+            }
+            .task(id: Wake(seek: player.seekCount, playing: player.isPlaying)) {
+                done = false
+                guard player.isPlaying else { return }
+                let wait = (words.last?.time ?? 0) + 0.2 - player.lyricsTime
+                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+                if !Task.isCancelled { done = true }
             }
             .id(player.seekCount)
         } else {

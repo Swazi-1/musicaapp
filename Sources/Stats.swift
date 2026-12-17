@@ -31,7 +31,16 @@ struct StatsView: View {
 
     private func content(_ s: ListenStats) -> some View {
         var byName: [String: Track] = [:]
-        for t in player.tracks { byName[t.url.lastPathComponent] = t }
+        // One pass over the library: each artist's song count and best-loved song (for their picture).
+        var artistSongs: [String: Int] = [:]
+        var artistCover: [String: (url: URL, seconds: Double)] = [:]
+        for t in player.tracks {
+            byName[t.url.lastPathComponent] = t
+            let a = t.artist.isEmpty ? "Unknown Artist" : t.artist
+            artistSongs[a, default: 0] += 1
+            let sec = s.songs[t.url.lastPathComponent] ?? 0
+            if artistCover[a].map({ sec > $0.seconds }) ?? true { artistCover[a] = (t.url, sec) }
+        }
         let artists: [(key: String, value: Double)] = Array(s.artists.sorted { $0.value > $1.value }.prefix(5))
         var all: [TopSong] = []
         for (k, v) in s.songs {
@@ -52,11 +61,7 @@ struct StatsView: View {
         let streak = Self.streak(s)
         let longest = max(streak, Self.longestStreak(s))
         let best = s.days.max { $0.value < $1.value }
-        // Best-loved song of an artist, for their picture.
-        func cover(_ artist: String) -> URL? {
-            player.tracks.filter { ($0.artist.isEmpty ? "Unknown Artist" : $0.artist) == artist }
-                .max { (s.songs[$0.url.lastPathComponent] ?? 0) < (s.songs[$1.url.lastPathComponent] ?? 0) }?.url
-        }
+        func cover(_ artist: String) -> URL? { artistCover[artist]?.url }
 
         return VStack(alignment: .leading, spacing: 28) {
             Button { showWrapped = true } label: { WrappedBanner() }
@@ -75,9 +80,7 @@ struct StatsView: View {
                 SettingsGroup("Top Artist") {
                     SettingsCard {
                         TopArtistBall(artist: top.key, seconds: top.value, cover: cover(top.key),
-                                      songs: player.tracks.filter {
-                                          ($0.artist.isEmpty ? "Unknown Artist" : $0.artist) == top.key
-                                      }.count)
+                                      songs: artistSongs[top.key] ?? 0)
                     }
                 }
             }

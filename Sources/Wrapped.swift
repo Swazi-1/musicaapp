@@ -132,6 +132,20 @@ struct WrapData {
 // MARK: - The story
 
 /// A full-screen recap told in pages, like stories: tap right for next, left for back, or let it play.
+/// Keeps the last recap, so page taps and the progress bar don't redo it. Redone when the period or the stats change.
+final class WrapCache {
+    private var key: (WrapPeriod, Double, Int, Int)?
+    private var last: WrapData?
+
+    func data(_ s: ListenStats, tracks: [Track], period: WrapPeriod) -> WrapData {
+        if let k = key, let last, k.0 == period, k.1 == s.seconds, k.2 == s.plays, k.3 == tracks.count { return last }
+        let d = WrapData(s, tracks: tracks, period: period)
+        key = (period, s.seconds, s.plays, tracks.count)
+        last = d
+        return d
+    }
+}
+
 struct WrappedView: View {
     @Environment(Player.self) private var player
     @Environment(\.dismiss) private var dismiss
@@ -140,11 +154,12 @@ struct WrappedView: View {
     /// When the current page started showing: the bar fills from this clock, so it can't lag behind fast taps.
     @State private var pageStart = Date.now
     @State private var shareImage: UIImage?
+    @State private var cache = WrapCache()
 
     private static let pageTime = 7.0
 
     var body: some View {
-        let data = WrapData(player.stats, tracks: player.tracks, period: period)
+        let data = cache.data(player.stats, tracks: player.tracks, period: period)
         let pages = Self.pages(for: data)
         let current = pages[min(page, pages.count - 1)]
 
@@ -205,7 +220,8 @@ struct WrappedView: View {
         VStack {
             // Only the page you're on fills; earlier ones are full, later ones empty. Never animated, so fast taps
             // can't leave several bars sliding at once.
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in
+            // The intro waits for a tap: no bar is filling there, so no timer either.
+            TimelineView(.animation(minimumInterval: 1.0 / 30, paused: page == 0)) { ctx in
                 let now = min(max(ctx.date.timeIntervalSince(pageStart) / Self.pageTime, 0), 1)
                 HStack(spacing: 4) {
                     ForEach(0..<count, id: \.self) { i in
@@ -480,7 +496,8 @@ private struct WrapBackground: View {
 
     var body: some View {
         let (a, b, c) = (colors[0], colors[1], colors[2])
-        TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in
+        // A slow drift: 20 fps looks the same as 30 and costs a third less.
+        TimelineView(.animation(minimumInterval: 1.0 / 20)) { ctx in
             MeshGradient(width: 3, height: 3, points: Self.points(ctx.date.timeIntervalSinceReferenceDate),
                          colors: [a, b, a, b, c, b, a, b, c], smoothsColors: true)
         }

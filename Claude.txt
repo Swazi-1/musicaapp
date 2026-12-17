@@ -1,0 +1,18 @@
+Aura 3.2.1 (build 23): Music Haptics with the screen off
+
+What I found
+- Core Haptics (what 3.2.0 used) is stopped by iOS as soon as the app goes to the background or the screen locks (Apple's docs: the engine stops with reason "applicationSuspended"). That part can't be changed.
+- But an app that is playing music keeps running with the screen off, and it can still play system sounds there, including the Taptic Engine's own haptic "sounds": 1519 (peek, a light tap) and 1520 (pop, a firm tap). Workout/interval timer apps use the same path to vibrate with the screen locked.
+
+What changed
+- Screen on: same as 3.2.0, Core Haptics with taps of any strength plus the soft texture.
+- Screen off / other app in front: Aura switches to the peek/pop taps for the beats by itself (firm hits = pop, lighter hits = peek), at most about 6 a second. The soft texture can't be done this way, so it's beats only.
+- It switches back to the full version when you come back to Aura.
+- The player now keeps the haptics in step with the song itself (every play/pause, song change and seek, also from the lock screen, Control Center and headphone buttons, plus every 20 seconds), instead of the screen doing it. Views don't update with the screen off, so before, a skip from the lock screen would have left the haptics on the old song.
+- Settings subtitle now says it also works with the screen off. README updated.
+
+Please test
+- Lock the phone while a song plays with Music Haptics on: you should feel the beat.
+- If you feel nothing with the screen off, check Settings → Sounds & Haptics: system haptics follow the iPhone's vibration settings. If it still doesn't work, tell me: the next option is a private iOS vibration function (fine for a sideloaded app, but Apple doesn't document it).
+
+Version: 3.2.0 (22) → 3.2.1 (23).
