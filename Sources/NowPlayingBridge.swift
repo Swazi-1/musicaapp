@@ -2,8 +2,8 @@
 import NowPlaying
 import UIKit
 
-/// iOS 27's Now Playing framework: the Lock Screen, Control Center and Dynamic Island controls, plus the official
-/// feedback command, which gives Aura a Favorite control there like Apple Music's.
+/// iOS 27's Now Playing framework: the Lock Screen, Control Center and Dynamic Island controls. The official feedback
+/// command (the star button iOS draws) turns Music Haptics on and off instead of favoriting.
 /// The framework watches this @Observable model and updates the system by itself whenever the player changes.
 /// If iOS refuses the session, Player falls back to the classic MPNowPlayingInfoCenter / MPRemoteCommandCenter code.
 @available(iOS 27.0, *)
@@ -45,7 +45,6 @@ final class NowPlayingBridge: MediaSessionRepresentable {
     }
 
     var commands: [MediaCommand] {
-        let fav = player.current.map { player.isFavorite($0) } ?? false
         return [
             .play { await self.player.resume(true) },
             .pause { await self.player.resume(false) },
@@ -53,10 +52,11 @@ final class NowPlayingBridge: MediaSessionRepresentable {
             .next { await self.player.next() },
             .previous { await self.player.prev() },
             .seekToPosition { time in await self.player.seek(time) },
-            // Apple Music's favorite: positive = starred. Changing it here stars/unstars the song in Aura too.
-            .feedback(title: "Favorite", shortTitle: "Favorite", status: fav ? .positive : .neutral) { status in
-                await self.player.setFavoriteFromSystem(status == .positive)
-            }.enabled(player.current != nil),
+            // The star iOS draws: filled = Music Haptics on, empty = off. iOS picks the icon, Aura only the meaning.
+            .feedback(title: "Music Haptics", shortTitle: "Haptics",
+                      status: player.hapticsOn ? .positive : .neutral) { status in
+                await self.player.setHapticsFromSystem(status == .positive)
+            }.enabled(MusicHaptics.supported),
         ]
     }
 

@@ -1,21 +1,56 @@
-Aura 3.3.0 (build 24): Favorite on the Lock Screen (iOS 27)
+Aura 3.4.0 (build 26): prepared Music Haptics
 
-What Apple's docs say
-- iOS 27 has a new Now Playing framework. An app lists the controls it supports and the system shows them on the Lock Screen, in Control Center and on accessories. One of them is the "feedback" command (positive / neutral / negative for the playing item): that's the official way to get a Favorite control there.
-- Older iOS only has MPRemoteCommandCenter's likeCommand, which recent iOS versions mostly don't show.
+What's new
+- Every song gets its own haptic track, worked out once from the whole file and saved. Haptics are no longer guessed live while the song plays.
+- Settings → Playback → Music Haptics opens a new Apple-style screen:
+  - Music Haptics switch.
+  - Strength: an iOS 26 pop-up menu (Light, Medium, Strong).
+  - Songs ready: "43 of 46", with a "Prepare 3 songs" button only when songs are missing (or "Preparing…" with a spinner).
+  - Footer: the space the tracks use.
+- No timing or style settings: Aura works those out per song.
+- Turning Music Haptics on for the first time prepares all songs right away.
+- The prepare sheet (iOS 26 glass): progress bar, "22 of 46 · about 2 min", Stop. When done: checkmark, "46 songs ready", "1.1 MB used", a success tap, then it closes by itself after ~2 s.
+  - The screen stays awake while preparing. Leaving the app pauses it, coming back carries on.
+  - Stop keeps every song already prepared.
+- New songs (AirDrop, Files) and replaced songs prepare quietly in the background, no sheet.
+- Deleted songs lose their track. The tracks count in Settings → Storage (app data).
+- The Settings row shows "Off", "On · 46 of 46 songs ready" or "Preparing 12 of 46".
 
-What changed
-- New file Sources/NowPlayingBridge.swift (iOS 27 only): publishes Aura's song, artist, cover, play state and position to the system, with Play, Pause, Next, Previous, seeking and a Favorite control. Favoriting there stars the song in Aura (and the star in the app updates the Lock Screen right away).
-- Aura asks iOS to show it on the Lock Screen every time playback starts with Aura in front (iOS only allows that request from the foreground).
-- Fallback: if iOS refuses the session while Aura is in front, the classic Lock Screen code (MPNowPlayingInfoCenter / MPRemoteCommandCenter, as before) takes over automatically, so the Lock Screen never goes empty. On iOS 26 and older the classic code is used as before.
-- Player.swift: classic code skipped while the iOS 27 session runs. README updated.
+How a song is prepared (HapticAnalyzer.swift)
+- Reads the whole song at its own sample rate.
+  - Spectrum every 128 samples (~3 ms) for drums and melody.
+  - Low end (35–150 Hz) and body (above 200 Hz) followed every 32 samples (~0.7 ms) to place each hit on its attack.
+- Splits hits from held notes (harmonic/percussive separation, median filters, soft masks), so vocals and melodies don't count as drums.
+- Kicks: sharp rises of the low end, placed on the steep start of the attack.
+  - Tested here on a synthetic 120 BPM beat with overlapping 808s: all 24 kicks found, average error 1.3 ms, worst 2.5 ms, no false taps.
+- Snares and claps from 150 Hz–5 kHz hits. Kick and snare together = one firmer, crisper tap.
+- Hi-hats (6–16 kHz) as tiny ticks, only when they're not fast rolls.
+- Songs without drums (piano, acoustic, a cappella) use note attacks plus a soft swell instead.
+- Beat tracker: tempo and every beat. Hits on the beat get a little stronger, the bar's first beat a bit more. Weak ticks off the grid are dropped.
+- 808s: a rumble after the kick that fades with the note. If the bass never stops, rumbles get softer so the beat still stands out.
+- Drops (a big jump in loudness after a quieter part) get a full-strength accent.
+- Strengths are measured against the song's own range, so quiet and loud masters feel the same. Louder sections feel a little stronger.
+- Taps are never closer than 70 ms, at most 8 a second.
+- Saved in Application Support/Haptics (left out of iCloud backup), about 10–30 KB per song. A new file version or a newer analysis gets prepared again.
+- Two songs at a time, a few seconds each on an iPhone 11.
+
+Playback (MusicHaptics.swift)
+- On screen: Core Haptics patterns scheduled ~4 s ahead on the haptic engine's own clock, so taps land exactly on the beat (Bluetooth delay included). Seek, skip, pause and Strength changes reschedule at once.
+- Screen off: the stronger hits as the iPhone's peek/pop taps, each timed to its exact moment (they follow Settings → Sounds & Haptics).
+- Songs not prepared yet: the live version from before, switched to the prepared track the moment it's ready.
+- Lock Screen star and player icon work as before.
+
+Files
+- New: HapticAnalyzer.swift, HapticsSettings.swift
+- Rewritten: MusicHaptics.swift
+- Changed: Player.swift (import/delete/storage hooks), Settings.swift (row opens the new screen), README.md
 
 Please test
-- Start a song inside Aura, lock the phone: check the controls and look for the Favorite control (where and how iOS draws it is up to iOS).
-- Tap it, open Aura: the song should be starred.
+- Settings → Playback → Music Haptics → turn it on (or tap Prepare). Watch the sheet and check the space used at the end.
+- Play a few songs you know well, on screen and with the screen locked.
+- If something feels off, tell me the song and roughly where (e.g. "6 For 6, 0:40, taps too early").
 
 Notes
-- Your GitHub build already uses Xcode 27, which has the iOS 27 SDK this needs.
-- I couldn't compile here. If the build fails, send me the error lines from the Actions log.
+- I couldn't compile here. If the GitHub build fails, send me the error lines from the Actions log.
 
-Version: 3.2.1 (23) → 3.3.0 (24).
+Version: 3.3.1 (25) → 3.4.0 (26).

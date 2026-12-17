@@ -39,8 +39,8 @@ struct SettingsView: View {
                                            subtitle: "Every song you tap plays shuffled", isOn: $alwaysShuffle)
                             if MusicHaptics.supported {
                                 CardDivider()
-                                SettingsToggle(icon: "iphone.radiowaves.left.and.right", colors: [.pink, .red], title: "Music Haptics",
-                                               subtitle: "Feel the beat, also with the screen off", isOn: $musicHaptics)
+                                NavigationLink { MusicHapticsView() } label: { HapticsSettingsRow(on: musicHaptics) }
+                                    .buttonStyle(.plain)
                             }
                             CardDivider()
                             CrossfadeControl(seconds: $crossfade)

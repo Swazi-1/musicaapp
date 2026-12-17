@@ -660,6 +660,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             for name in names {
                 LyricsStore.forget(name)
                 stats.forgetSong(name)
+                HapticPrep.shared.forget(name)
             }
             let favoriteCount = favorites.count
             favorites.subtract(names)
@@ -758,7 +759,17 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func performImport(_ urls: [URL]) async {
         let d = dir
+        let known = Set(tracks.map(\.url))
         let (skipped, replaced) = await Task.detached(priority: .userInitiated) { await Self.copyIn(urls, to: d) }.value
+        defer {
+            // Music Haptics on: new and replaced songs prepare quietly in the background (no sheet).
+            let redo = Set(replaced)
+            for name in redo { HapticPrep.shared.forget(name) }
+            if UserDefaults.standard.bool(forKey: "musicHaptics") {
+                HapticPrep.shared.prepare(tracks.filter { !known.contains($0.url) || redo.contains($0.url.lastPathComponent) },
+                                          quiet: true)
+            }
+        }
         if !replaced.isEmpty {
             // A new version of a song: its cover, tags and lyrics are read again (it keeps its place, plays and favorite).
             Artwork.forget(replaced.map { dir.appendingPathComponent($0, isDirectory: false) })
@@ -796,7 +807,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             b.songs = files.reduce(Int64(0)) { $0 + Self.bytes(of: $1) }
             b.artwork = Self.bytes(in: art)
             b.lyrics = Self.bytes(in: lyrics)
-            b.data = Self.bytes(of: queue) + Self.bytes(of: library) + Self.bytes(of: ListenStats.file)
+            b.data = Self.bytes(of: queue) + Self.bytes(of: library) + Self.bytes(of: ListenStats.file) + HapticStore.bytes()
             return b
         }.value
     }
@@ -1014,6 +1025,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         stats.forgetSong(t.url.lastPathComponent)
         saveStats()
         LyricsStore.forget(t.url.lastPathComponent)
+        HapticPrep.shared.forget(t.url.lastPathComponent)
         pruneLists()
         // Like skipping: the queue or the list carries on (paused if it was paused) instead of everything stopping.
         if wasCurrent, !advance(autoplay: wasPlaying) { stop() }
@@ -1585,11 +1597,15 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// Bumped on every seek so the paused progress bar redraws (its timer is stopped while paused).
     /// Bumped on every song start and seek, so Music Haptics jumps along too (lock screen and headphone buttons included).
     private(set) var seekCount = 0 { didSet { syncHaptics() } }
+    /// Music Haptics switched on and not paused (the Lock Screen star shows this).
+    private(set) var hapticsOn = UserDefaults.standard.bool(forKey: "musicHaptics") && !UserDefaults.standard.bool(forKey: "musicHapticsPaused")
 
     /// Points Music Haptics at the song and spot you're hearing, or stops it. Also called when its settings change.
     func syncHaptics() {
         let d = UserDefaults.standard
-        guard d.bool(forKey: "musicHaptics"), !d.bool(forKey: "musicHapticsPaused"), isPlaying, let u = current?.url else {
+        let on = d.bool(forKey: "musicHaptics") && !d.bool(forKey: "musicHapticsPaused")
+        if hapticsOn != on { hapticsOn = on }
+        guard on, isPlaying, let u = current?.url else {
             MusicHaptics.shared.stop()
             return
         }
@@ -1878,11 +1894,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         updateNowPlaying()
     }
 
-    /// The Lock Screen's Favorite control (iOS 27).
-    func setFavoriteFromSystem(_ on: Bool) {
-        guard let t = current, isFavorite(t) != on else { return }
-        toggleFavorite(t)
-        Haptic.success()
+    /// The Lock Screen's star (iOS 27): Music Haptics on or off. On also switches the feature on in Settings;
+    /// off only pauses it, like the icon in the player.
+    func setHapticsFromSystem(_ on: Bool) {
+        let d = UserDefaults.standard
+        if on { d.set(true, forKey: "musicHaptics") }
+        d.set(!on, forKey: "musicHapticsPaused")
+        syncHaptics()
     }
 
     private func updateNowPlaying() {
