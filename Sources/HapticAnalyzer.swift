@@ -7,7 +7,7 @@ import Foundation
 /// One song's Music Haptics, worked out once from the whole file (HapticAnalyzer) and played in step with the music.
 struct HapticTrack: Codable, Sendable {
     /// Bump when the analysis changes: older tracks then count as "not ready" and are prepared again.
-    static let version = 4
+    static let version = 5
     /// Seconds between two `texture` values.
     static let textureStep = 0.1
 
@@ -458,6 +458,38 @@ enum HapticAnalyzer {
             }
         }
 
+        // MARK: Parts without bass (intros, breakdowns)
+        // No bass within 2 s: rap consonants easily pass for snares there, and with nothing else it feels empty.
+        // So snares must be strong and on the 16th grid, and a soft tap from the music marks the beat (every beat,
+        // or every second beat above 100 BPM), with a gentle swell underneath. Tested: Sprinter's breakdown went
+        // from 3.4 random "snares" a second to 1.5 real ones plus a steady soft pulse; Gas's intro got its pulse.
+        let lowTimes = kicks.map { $0.t }
+        func bassless(_ t: Double) -> Bool {
+            guard let j = nearest(lowTimes, t) else { return true }
+            return abs(lowTimes[j] - t) > 2
+        }
+        if !noDrums {
+            let snareMid = percentile(taps.filter { $0.k == .snare }.map { $0.i }, 0.5)
+            let sixteenth = tempo > 0 ? 60 / tempo / 4 : 0
+            for i in taps.indices where taps[i].k == .snare && bassless(taps[i].t) {
+                var keep = taps[i].i >= snareMid
+                if keep, tempo > 0, let j = nearest(beats, taps[i].t) {
+                    let q = (taps[i].t - beats[j]) / sixteenth
+                    keep = abs(q - q.rounded()) * sixteenth < 0.03
+                }
+                if !keep { taps[i].i = 0 }
+            }
+            if tempo > 0 {
+                let every = tempo > 100 ? 2 : 1
+                let noteTimes = notes.map { $0.t }
+                for (j, b) in beats.enumerated() where j % every == 0 && bassless(b) {
+                    guard let n = nearest(noteTimes, b), abs(noteTimes[n] - b) < 0.045 else { continue }
+                    taps.append(HapticTrack.Tap(t: notes[n].t, i: 0.25 + 0.25 * noteN(notes[n].v), s: 0.5, k: .note))
+                }
+                taps.sort { $0.t < $1.t }
+            }
+        }
+
         // MARK: Drops
         for d in drops {
             if let j = taps.indices.first(where: { taps[$0].k == .kick && taps[$0].t >= d - 0.15 && taps[$0].t <= d + 0.6 }) {
@@ -502,11 +534,13 @@ enum HapticAnalyzer {
         for i in taps.indices { taps[i].i = min(1, taps[i].i) }
 
         // MARK: Texture for songs without drums
-        var texture: [Float] = []
-        if noDrums {
-            let ref = percentile(loud, 0.95)
-            texture = loud.map { pow(clamp(($0 - (ref - 30)) / 30), 1.5) }
+        // Texture: the whole song without drums, else only the parts without bass.
+        let ref = percentile(loud, 0.95)
+        var texture = loud.indices.map { k -> Float in
+            let t = Double(k) * HapticTrack.textureStep
+            return noDrums || bassless(t) ? pow(clamp((loud[k] - (ref - 30)) / 30), 1.5) : 0
         }
+        if !texture.contains(where: { $0 >= 0.05 }) { texture = [] }
 
         return HapticTrack(duration: duration, tempo: tempo, taps: taps,
                            rumbles: rumbles.sorted { $0.t < $1.t }, texture: texture)
