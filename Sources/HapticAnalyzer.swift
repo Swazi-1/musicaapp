@@ -7,7 +7,7 @@ import Foundation
 /// One song's Music Haptics, worked out once from the whole file (HapticAnalyzer) and played in step with the music.
 struct HapticTrack: Codable, Sendable {
     /// Bump when the analysis changes: older tracks then count as "not ready" and are prepared again.
-    static let version = 1
+    static let version = 4
     /// Seconds between two `texture` values.
     static let textureStep = 0.1
 
@@ -168,6 +168,10 @@ enum HapticAnalyzer {
         var spec: [Float] = []
         spec.reserveCapacity((length / hop + 2) * nb)
         var pending: [Float] = []
+        // The low band at 1/16 of the sample rate (plenty below 150 Hz): for telling a new 808 note from a held one.
+        var bass: [Float] = []
+        bass.reserveCapacity(length / 16 + 2)
+        var bassPhase = 0
         var window = [Float](repeating: 0, count: n)
         vDSP_hann_window(&window, vDSP_Length(n), Int32(vDSP_HANN_NORM))
         var frame = [Float](repeating: 0, count: n)
@@ -187,7 +191,11 @@ enum HapticAnalyzer {
                 var k = 1 / Float(chans)
                 vDSP_vsmul(base, 1, &k, base, 1, vDSP_Length(m))
             }
-            blocks(lowFilter.apply(input: mono), carry: &lowCarry, into: &lowSq)
+            let lowBand = lowFilter.apply(input: mono)
+            blocks(lowBand, carry: &lowCarry, into: &lowSq)
+            var q = bassPhase
+            while q < lowBand.count { bass.append(lowBand[q]); q += 16 }
+            bassPhase = q - lowBand.count
             blocks(bodyFilter.apply(input: mono), carry: &bodyCarry, into: &bodySq)
 
             pending += mono
@@ -297,18 +305,65 @@ enum HapticAnalyzer {
         for i in rise..<lowDB.count { kickODF[i] = max(0, lowDB[i] - lowDB[i - rise]) }
         let lowTop = percentile(lowDB, 0.99)
         var kicks: [(t: Double, level: Float)] = []
-        for p in pick(kickODF, step: envStep, gap: 0.09, delta: 0.22) where kickODF[p] >= 6 && lowDB[p] > lowTop - 28 {
-            let on = riseStart(lowDB, peak: p, back: Int(0.04 / envStep))
+        let bassRate = sr / 16
+        for p in pick(kickODF, step: envStep, gap: 0.09, delta: 0.22) where kickODF[p] >= 3 {
+            // Loud enough = its peak (not the middle of its rise) within 18 dB of the song's loudest bass. Measuring
+            // mid-rise threw away big 808s coming out of silence (Sprinter 62.3 s); 22 dB let low bleed through (Gas).
+            guard (lowDB[p...min(lowDB.count - 1, p + Int(0.06 / envStep))].max() ?? -200) > lowTop - 18 else { continue }
+            // A small rise (3–6 dB) is a new 808 note cutting off the last one at about the same loudness (drill,
+            // trap). It counts when it clearly beats the ripple of the half second before it, so a ringing bass
+            // doesn't tap on its own wobble. (A 6 dB minimum missed every second 808 in a row.)
+            let small = kickODF[p] < 6
+            if small {
+                let a = max(0, p - Int(0.5 / envStep)), b = max(a + 1, p - Int(0.05 / envStep))
+                guard kickODF[p] >= 3 * percentile(Array(kickODF[a..<b]), 0.9) else { continue }
+            }
+            var on = riseStart(lowDB, peak: p, back: Int(0.04 / envStep))
+            // A modest rise inside a held 808 is only a new note if the pitch jumps up (808s start high and glide
+            // down). Same pitch = the note wobbling; lower = the end of its glide. Tested on "Gas": 20 bass taps in
+            // 10 s became the 7 real notes.
+            if kickODF[p] < 10 {
+                let t = Double(on) * envStep
+                let before = bassPitch(bass, rate: bassRate, at: t - 0.11, setup: setup)
+                let after = bassPitch(bass, rate: bassRate, at: t + 0.02, setup: setup)
+                guard before > 0, after > before * 1.08 else { continue }
+            }
+            if small {
+                // The new note starts where the old one was cut: the dip right before the rise.
+                let a = max(0, on - Int(0.02 / envStep))
+                var m = on
+                for j in a...on where lowDB[j] < lowDB[m] { m = j }
+                if lowDB[on] - lowDB[m] >= 1 { on = m }
+            }
             let end = min(lowDB.count - 1, on + Int(0.06 / envStep))
             kicks.append((Double(on) * envStep, lowDB[on...end].max() ?? lowDB[p]))
         }
 
         // MARK: Snares and claps
-        let snareODF = flux(hitDB, bands(150, 5000))
+        // Snares and claps hit the whole top of the spectrum at once; rap and melodies only parts of it. So: the
+        // rise of the hit part across 1.5–14 kHz, weighted by how many of those bands rise together. Tested on
+        // "Gas": 5 "snares" a second (mostly syllables) became 2.5, on the song's drum pattern.
+        let high = bands(1500, 14000)
+        var snareODF = [Float](repeating: 0, count: frames), broad = [Float](repeating: 0, count: frames)
+        if !high.isEmpty {
+            for f in 3..<frames {
+                var sum: Float = 0, rising = 0
+                let pf = (f - 3) * nb, cf = f * nb
+                for b in high {
+                    let prev = max(hitDB[pf + max(0, b - 1)], hitDB[pf + b], hitDB[pf + min(nb - 1, b + 1)])
+                    let d = hitDB[cf + b] - prev
+                    if d > 0 { sum += d }
+                    if d > 3 { rising += 1 }
+                }
+                let share = Float(rising) / Float(high.count)
+                broad[f] = share
+                snareODF[f] = sum / Float(high.count) * share * share
+            }
+        }
         let bodyTop = percentile(bodyDB, 0.99)
         let near = Int(0.02 / envStep)
         var snares: [(t: Double, v: Float)] = []
-        for p in pick(snareODF, step: fineStep, gap: 0.08, delta: 0.25) {
+        for p in pick(snareODF, step: fineStep, gap: 0.1, delta: 0.3) where broad[p] >= 0.4 {
             let ei = min(bodyDB.count - 1, Int(frameTime(p) / envStep))
             var pk = ei
             for j in max(0, ei - near)...min(bodyDB.count - 1, ei + near) where bodyDB[j] > bodyDB[pk] { pk = j }
@@ -358,10 +413,11 @@ enum HapticAnalyzer {
         }
 
         // MARK: Taps, set against the song's own range
-        let kickN = spread(kicks.map { $0.level }), snareN = spread(snares.map { $0.v })
+        let snareN = spread(snares.map { $0.v })
         let hatN = spread(hats.map { $0.v }), noteN = spread(notes.map { $0.v })
+        // Bass strength from its real level against the song's loudest bass: a soft low hit feels soft.
         var taps: [HapticTrack.Tap] = kicks.map {
-            HapticTrack.Tap(t: $0.t, i: 0.45 + 0.55 * pow(kickN($0.level), 0.8), s: 0.28, k: .kick)
+            HapticTrack.Tap(t: $0.t, i: 0.3 + 0.7 * clamp(($0.level - (lowTop - 24)) / 22), s: 0.28, k: .kick)
         }
         let kickTimes = kicks.map { $0.t }
         for s in snares {
@@ -383,7 +439,7 @@ enum HapticAnalyzer {
         taps.sort { $0.t < $1.t }
 
         // MARK: Beat grid
-        let (tempo, beats) = beatGrid(kickODF, envStep, snareODF, fineStep, duration)
+        let (tempo, beats) = beatGrid(kicks.map { $0.t }, snares.map { $0.t }, hats.map { $0.t }, duration)
         if tempo > 0, beats.count > 8 {
             var phase = [Float](repeating: 0, count: 4)
             for tap in taps where tap.k == .kick {
@@ -458,49 +514,63 @@ enum HapticAnalyzer {
 
     // MARK: - Beat tracking
 
-    /// Tempo (autocorrelation, leaning towards 120 BPM) and every beat (dynamic programming over the whole song).
-    /// Tempo 0 = no steady beat.
-    private static func beatGrid(_ kickODF: [Float], _ envStep: Double, _ snareODF: [Float], _ fineStep: Double,
+    /// Tempo and every beat, from the hits found (kicks, snares, hi-hats): a tempo scores by how well the rhythm
+    /// repeats after 1, 2 and 4 beats (a single lag mixed up triplets: Sprinter came out at 93 instead of 139),
+    /// then a beat tracker places every beat (dynamic programming over the whole song). Tempo 0 = no steady beat.
+    private static func beatGrid(_ kicks: [Double], _ snares: [Double], _ hats: [Double],
                                  _ duration: Double) -> (Double, [Double]) {
         let fps = 100.0
         let count = Int(duration * fps)
         guard count > 400 else { return (0, []) }
-        func binned(_ x: [Float], _ step: Double) -> [Float] {
-            var out = [Float](repeating: 0, count: count)
-            let ref = percentile(x.filter { $0 > 0 }, 0.98)
-            guard ref > 0 else { return out }
-            for i in x.indices where x[i] > 0 {
-                let j = Int(Double(i) * step * fps)
-                if j < count { out[j] = max(out[j], min(2, x[i] / ref)) }
+        var raw = [Double](repeating: 0, count: count)
+        for (list, w) in [(kicks, 1.0), (snares, 0.8), (hats, 0.3)] {
+            for t in list {
+                let j = Int(t * fps)
+                if j >= 0, j < count { raw[j] += w }
             }
-            return out
         }
-        var oe = binned(kickODF, envStep)
-        let sn = binned(snareODF, fineStep)
-        for i in oe.indices { oe[i] += sn[i] }
-        let mean = oe.reduce(0, +) / Float(count)
-        var sd: Float = 0
-        for v in oe { sd += (v - mean) * (v - mean) }
-        sd = (sd / Float(count)).squareRoot()
-        guard sd > 0 else { return (0, []) }
-        oe = oe.map { max(0, $0 - mean) / sd }
-
-        var ac0: Float = 0
-        vDSP_dotpr(oe, 1, oe, 1, &ac0, vDSP_Length(count))
-        var bpm = 120.0, best: Float = -1, bestRaw: Float = 0
-        for b in stride(from: 60.0, through: 200.0, by: 0.5) {
-            let lag = Int((fps * 60 / b).rounded())
-            guard lag < count else { continue }
-            var ac: Float = 0
-            oe.withUnsafeBufferPointer { p in vDSP_dotpr(p.baseAddress!, 1, p.baseAddress! + lag, 1, &ac, vDSP_Length(count - lag)) }
-            let w = Float(exp(-0.5 * pow(log2(b / 120), 2)))
-            if ac * w > best { best = ac * w; bestRaw = ac; bpm = b }
+        // Smoothed (Gaussian, 20 ms), so hits a few ms off still line up.
+        let kernel = (-6...6).map { exp(-0.5 * Double($0 * $0) / 4) }
+        var oe = [Double](repeating: 0, count: count)
+        for i in 0..<count where raw[i] > 0 {
+            for (k, g) in kernel.enumerated() {
+                let j = i + k - 6
+                if j >= 0, j < count { oe[j] += raw[i] * g }
+            }
         }
-        guard ac0 > 0, bestRaw / ac0 > 0.2 else { return (0, []) }
+        let mean = oe.reduce(0, +) / Double(count)
+        let z = oe.map { $0 - mean }
+        let maxLag = Int(4 * fps * 60 / 60) + 2
+        var ac = [Double](repeating: 0, count: maxLag + 1)
+        z.withUnsafeBufferPointer { p in
+            for lag in 0...maxLag where lag < count {
+                var v = 0.0
+                vDSP_dotprD(p.baseAddress!, 1, p.baseAddress! + lag, 1, &v, vDSP_Length(count - lag))
+                ac[lag] = v
+            }
+        }
+        guard ac[0] > 0 else { return (0, []) }
+        func at(_ lag: Double) -> Double {
+            let i = Int(lag), f = lag - Double(i)
+            guard i + 1 < ac.count else { return 0 }
+            return (ac[i] * (1 - f) + ac[i + 1] * f) / ac[0]
+        }
+        func score(_ bpm: Double) -> Double {
+            let lag = fps * 60 / bpm
+            return at(lag) + 0.5 * at(2 * lag) + 0.25 * at(4 * lag)
+        }
+        var bpm = 60.0, best = -Double.infinity
+        for b in stride(from: 60.0, through: 180.0, by: 0.5) where score(b) > best {
+            best = score(b)
+            bpm = b
+        }
+        guard best >= 0.15 else { return (0, []) }
+        // Half-time feel (drill at 70): beats at the full tempo when it fits almost as well.
+        if bpm * 2 <= 180, score(bpm * 2) >= 0.8 * best { bpm *= 2 }
 
         let period = fps * 60 / bpm
         let pMin = max(1, Int(period / 2)), pMax = Int(period * 2)
-        var score = oe.map(Double.init)
+        var total = oe
         var back = [Int](repeating: -1, count: count)
         for t in 0..<count {
             let hi = t - pMin
@@ -508,12 +578,12 @@ enum HapticAnalyzer {
             var bs = -Double.infinity, bp = -1
             for p in max(0, t - pMax)...hi {
                 let d = log(Double(t - p) / period)
-                let c = score[p] - 100 * d * d
+                let c = total[p] - 100 * d * d
                 if c > bs { bs = c; bp = p }
             }
-            if bp >= 0 { score[t] += bs; back[t] = bp }
+            if bp >= 0 { total[t] += bs; back[t] = bp }
         }
-        var t = (max(0, count - pMax)..<count).max { score[$0] < score[$1] } ?? count - 1
+        var t = (max(0, count - pMax)..<count).max { total[$0] < total[$1] } ?? count - 1
         var beats: [Double] = []
         while t >= 0 {
             beats.append(Double(t) / fps)
@@ -523,6 +593,39 @@ enum HapticAnalyzer {
     }
 
     // MARK: - Helpers
+
+    /// The bass note's pitch (30–160 Hz) in a 93 ms window starting at `t`, from the low band kept at 1/16 rate.
+    /// 0 if outside the song. Zero-padded FFT plus parabolic interpolation: about 1 Hz accurate.
+    private static func bassPitch(_ x: [Float], rate: Double, at t: Double, setup: FFTSetup) -> Double {
+        let w = 256, i = Int(t * rate)
+        guard i >= 0, i + w <= x.count else { return 0 }
+        var hann = [Float](repeating: 0, count: w)
+        vDSP_hann_window(&hann, vDSP_Length(w), Int32(vDSP_HANN_NORM))
+        var buf = [Float](repeating: 0, count: n)
+        x.withUnsafeBufferPointer { p in vDSP_vmul(p.baseAddress! + i, 1, hann, 1, &buf, 1, vDSP_Length(w)) }
+        var re = [Float](repeating: 0, count: n / 2), im = [Float](repeating: 0, count: n / 2)
+        var mags = [Float](repeating: 0, count: n / 2)
+        re.withUnsafeMutableBufferPointer { rp in
+            im.withUnsafeMutableBufferPointer { ip in
+                var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                buf.withUnsafeBufferPointer { bp in
+                    bp.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: n / 2) {
+                        vDSP_ctoz($0, 2, &split, 1, vDSP_Length(n / 2))
+                    }
+                }
+                vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
+                mags.withUnsafeMutableBufferPointer { vDSP_zvabs(&split, 1, $0.baseAddress!, 1, vDSP_Length(n / 2)) }
+            }
+        }
+        let binHz = rate / Double(n)
+        let lo = max(1, Int(30 / binHz)), hi = min(n / 2 - 2, Int(160 / binHz))
+        guard hi > lo else { return 0 }
+        var j = lo
+        for k in lo...hi where mags[k] > mags[j] { j = k }
+        let a = log(Double(mags[j - 1]) + 1e-12), b = log(Double(mags[j]) + 1e-12), c = log(Double(mags[j + 1]) + 1e-12)
+        let den = a - 2 * b + c
+        return (Double(j) + (den != 0 ? 0.5 * (a - c) / den : 0)) * binHz
+    }
 
     /// RBJ biquad (b0, b1, b2, a1, a2), Butterworth Q.
     private static func rbj(lowPass: Bool, _ f: Double, _ sr: Double) -> [Double] {

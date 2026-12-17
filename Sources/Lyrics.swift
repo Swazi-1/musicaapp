@@ -567,12 +567,17 @@ private struct KaraokeLine: View {
         }
     }
 
+    /// One attributed string, each word with its own brightness. (Nesting styled Texts inside a localized
+    /// interpolation, as before, could draw the whole line empty.)
     private func line(_ now: TimeInterval) -> Text {
-        words.reduce(Text("")) { (t: Text, w: LyricLine.Word) -> Text in
+        var s = AttributedString()
+        for w in words {
+            var part = AttributedString(w.text)
             let f = min(max((now - w.time) / 0.18, 0), 1)
-            return Text("\(t)\(Text(w.text).foregroundStyle(.white.opacity(0.35 + 0.65 * f)))")
+            part.foregroundColor = .white.opacity(0.35 + 0.65 * f)
+            s += part
         }
-        .font(.system(size: size, weight: .bold))
+        return Text(s).font(.system(size: size, weight: .bold))
     }
 }
 

@@ -743,27 +743,6 @@ struct NowPlayingView: View {
                     .accessibilityLabel("Close Player")
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction { close() }
-                    .overlay(alignment: .trailing) {
-                        // Like Apple Music: shown while Music Haptics is on in Settings, tap to pause or resume them.
-                        if musicHaptics, MusicHaptics.supported {
-                            Button {
-                                if MenuGuard.swallowTap() { return }
-                                hapticsPaused.toggle()
-                                Haptic.select()
-                            } label: {
-                                Image(systemName: hapticsPaused ? "iphone" : "iphone.radiowaves.left.and.right")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white.opacity(hapticsPaused ? 0.4 : 0.85))
-                                    .contentTransition(.symbolEffect(.replace))
-                                    .frame(width: 44, height: 32)
-                                    .contentShape(.rect)
-                            }
-                            .buttonStyle(.plain)
-                            .padding(.trailing, 16)
-                            .accessibilityLabel("Music Haptics")
-                            .accessibilityValue(hapticsPaused ? "Off" : "On")
-                        }
-                    }
                 if pane == .art {
                     Spacer(minLength: 16)
                     coverSlot.padding(.horizontal, 30)
@@ -984,6 +963,18 @@ struct NowPlayingView: View {
                 .disabled(player.lyrics == nil && !player.lyricsLoading && pane != .lyrics)
                 .accessibilityLabel("Lyrics")
                 .frame(maxWidth: .infinity)
+            // Like Apple Music: in the bottom row while Music Haptics is on in Settings, tap to pause or resume them.
+            if musicHaptics, MusicHaptics.supported {
+                ToggleIcon(systemImage: "iphone.radiowaves.left.and.right", on: !hapticsPaused) {
+                    if MenuGuard.swallowTap() { return }
+                    hapticsPaused.toggle()
+                    Haptic.select()
+                }
+                .opacity(hapticsPaused ? 0.45 : 1)
+                .accessibilityLabel("Music Haptics")
+                .accessibilityValue(hapticsPaused ? "Off" : "On")
+                .frame(maxWidth: .infinity)
+            }
             RouteButton()
                 .frame(maxWidth: .infinity)
             ToggleIcon(systemImage: "list.bullet", on: pane == .queue) {
