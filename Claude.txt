@@ -1,18 +1,21 @@
-Aura 3.2.1 (build 23): Music Haptics with the screen off
+Aura 3.3.0 (build 24): Favorite on the Lock Screen (iOS 27)
 
-What I found
-- Core Haptics (what 3.2.0 used) is stopped by iOS as soon as the app goes to the background or the screen locks (Apple's docs: the engine stops with reason "applicationSuspended"). That part can't be changed.
-- But an app that is playing music keeps running with the screen off, and it can still play system sounds there, including the Taptic Engine's own haptic "sounds": 1519 (peek, a light tap) and 1520 (pop, a firm tap). Workout/interval timer apps use the same path to vibrate with the screen locked.
+What Apple's docs say
+- iOS 27 has a new Now Playing framework. An app lists the controls it supports and the system shows them on the Lock Screen, in Control Center and on accessories. One of them is the "feedback" command (positive / neutral / negative for the playing item): that's the official way to get a Favorite control there.
+- Older iOS only has MPRemoteCommandCenter's likeCommand, which recent iOS versions mostly don't show.
 
 What changed
-- Screen on: same as 3.2.0, Core Haptics with taps of any strength plus the soft texture.
-- Screen off / other app in front: Aura switches to the peek/pop taps for the beats by itself (firm hits = pop, lighter hits = peek), at most about 6 a second. The soft texture can't be done this way, so it's beats only.
-- It switches back to the full version when you come back to Aura.
-- The player now keeps the haptics in step with the song itself (every play/pause, song change and seek, also from the lock screen, Control Center and headphone buttons, plus every 20 seconds), instead of the screen doing it. Views don't update with the screen off, so before, a skip from the lock screen would have left the haptics on the old song.
-- Settings subtitle now says it also works with the screen off. README updated.
+- New file Sources/NowPlayingBridge.swift (iOS 27 only): publishes Aura's song, artist, cover, play state and position to the system, with Play, Pause, Next, Previous, seeking and a Favorite control. Favoriting there stars the song in Aura (and the star in the app updates the Lock Screen right away).
+- Aura asks iOS to show it on the Lock Screen every time playback starts with Aura in front (iOS only allows that request from the foreground).
+- Fallback: if iOS refuses the session while Aura is in front, the classic Lock Screen code (MPNowPlayingInfoCenter / MPRemoteCommandCenter, as before) takes over automatically, so the Lock Screen never goes empty. On iOS 26 and older the classic code is used as before.
+- Player.swift: classic code skipped while the iOS 27 session runs. README updated.
 
 Please test
-- Lock the phone while a song plays with Music Haptics on: you should feel the beat.
-- If you feel nothing with the screen off, check Settings → Sounds & Haptics: system haptics follow the iPhone's vibration settings. If it still doesn't work, tell me: the next option is a private iOS vibration function (fine for a sideloaded app, but Apple doesn't document it).
+- Start a song inside Aura, lock the phone: check the controls and look for the Favorite control (where and how iOS draws it is up to iOS).
+- Tap it, open Aura: the song should be starred.
 
-Version: 3.2.0 (22) → 3.2.1 (23).
+Notes
+- Your GitHub build already uses Xcode 27, which has the iOS 27 SDK this needs.
+- I couldn't compile here. If the build fails, send me the error lines from the Actions log.
+
+Version: 3.2.1 (23) → 3.3.0 (24).

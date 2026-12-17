@@ -414,7 +414,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var tracks: [Track] = []
     private(set) var current: Track?
     /// Music Haptics follows every play/pause (also from the lock screen, where no view redraws).
-    private(set) var isPlaying = false { didSet { if isPlaying != oldValue { syncHaptics() } } }
+    private(set) var isPlaying = false {
+        didSet {
+            guard isPlaying != oldValue else { return }
+            syncHaptics()
+            if isPlaying { claimNowPlaying() }
+        }
+    }
+    /// iOS 27: the Now Playing framework runs the Lock Screen (with a Favorite control). Kept as AnyObject so this
+    /// file still builds without iOS 27 types; nil = the classic MPNowPlayingInfoCenter code below is in charge.
+    @ObservationIgnored private var nowPlayingBridge: AnyObject?
     /// Setting the cover also sets the 3×3 colors the player's living background is made of.
     private(set) var art: UIImage? { didSet { palette = art.map { Artwork.palette(of: $0) } ?? Artwork.defaultPalette } }
     /// Nine colors from the cover, row by row (top left first), for the moving background in the full player.
@@ -553,7 +562,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         // Long-form audio is Apple's setting for music apps (proper AirPlay 2 behavior).
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
-        setupRemote()
+        useModernNowPlaying()
         observeSession()
         // Show the saved song list on the very first frame, then check the folder for changes.
         if let data = try? Data(contentsOf: libraryFile),
@@ -1838,8 +1847,47 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     // MARK: Lock screen / Control Center
 
+    // MARK: Now Playing (iOS 27 framework, classic fallback)
+
+    private func useModernNowPlaying() {
+        #if canImport(NowPlaying)
+        if #available(iOS 27.0, *) {
+            nowPlayingBridge = NowPlayingBridge(player: self)
+            return
+        }
+        #endif
+        setupRemote()
+    }
+
+    /// Asks iOS to show Aura on the Lock Screen (only works while Aura is in front, so it's asked again on every play).
+    private func claimNowPlaying() {
+        #if canImport(NowPlaying)
+        if #available(iOS 27.0, *), let b = nowPlayingBridge as? NowPlayingBridge {
+            Task {
+                // Refused with Aura in front: the classic controls take over for good, so the Lock Screen never goes empty.
+                if await !b.claim() { self.fallBackToClassicNowPlaying() }
+            }
+        }
+        #endif
+    }
+
+    private func fallBackToClassicNowPlaying() {
+        guard nowPlayingBridge != nil else { return }
+        nowPlayingBridge = nil
+        setupRemote()
+        updateNowPlaying()
+    }
+
+    /// The Lock Screen's Favorite control (iOS 27).
+    func setFavoriteFromSystem(_ on: Bool) {
+        guard let t = current, isFavorite(t) != on else { return }
+        toggleFavorite(t)
+        Haptic.success()
+    }
+
     private func updateNowPlaying() {
-        guard let t = current, let a = audio else { return }
+        // The iOS 27 framework updates the Lock Screen by itself.
+        guard nowPlayingBridge == nil, let t = current, let a = audio else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: t.title,
             MPMediaItemPropertyArtist: t.artist,
@@ -1854,6 +1902,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     private func setupRemote() {
+        guard nowPlayingBridge == nil else { return }
         let c = MPRemoteCommandCenter.shared()
         // A media-services reset can leave the old handlers behind: start clean, then add today's.
         c.playCommand.removeTarget(nil)

@@ -1,0 +1,76 @@
+#if canImport(NowPlaying)
+import NowPlaying
+import UIKit
+
+/// iOS 27's Now Playing framework: the Lock Screen, Control Center and Dynamic Island controls, plus the official
+/// feedback command, which gives Aura a Favorite control there like Apple Music's.
+/// The framework watches this @Observable model and updates the system by itself whenever the player changes.
+/// If iOS refuses the session, Player falls back to the classic MPNowPlayingInfoCenter / MPRemoteCommandCenter code.
+@available(iOS 27.0, *)
+@Observable @MainActor
+final class NowPlayingBridge: MediaSessionRepresentable {
+    let id = "aura.player"
+    @ObservationIgnored private let player: Player
+    @ObservationIgnored private var session: MediaSession<NowPlayingBridge>?
+
+    init(player: Player) {
+        self.player = player
+    }
+
+    var content: (any MediaContentRepresentable)? {
+        guard let t = player.current else { return nil }
+        let url = t.url
+        return MusicContent(
+            id: url.lastPathComponent,
+            songTitle: t.title,
+            artistName: t.artist,
+            albumName: "",
+            type: .audio,
+            duration: player.duration > 0 ? MediaDuration.finite(player.duration) : nil,
+            // `Artwork` alone is Aura's cover cache; the framework's type is spelled out.
+            artwork: NowPlaying.Artwork(id: url.lastPathComponent) { _ in
+                let img = await Artwork.load(url, px: 1000) ?? Artwork.placeholder
+                guard let cg = img.cgImage ?? Artwork.placeholder.cgImage else { throw CancellationError() }
+                return try ArtworkRepresentation(cgImage: cg)
+            }
+        )
+    }
+
+    var playbackSnapshot: MediaPlaybackSnapshot? {
+        guard player.current != nil else { return nil }
+        // Read so a seek (and every song start) sends a fresh position; `time` itself isn't observed.
+        _ = player.seekCount
+        return MediaPlaybackSnapshot(state: player.isPlaying ? .playing(rate: 1.0) : .paused,
+                                     elapsedTime: player.time, timestamp: .now)
+    }
+
+    var commands: [MediaCommand] {
+        let fav = player.current.map { player.isFavorite($0) } ?? false
+        return [
+            .play { await self.player.resume(true) },
+            .pause { await self.player.resume(false) },
+            .togglePlayPause { await self.player.toggle() },
+            .next { await self.player.next() },
+            .previous { await self.player.prev() },
+            .seekToPosition { time in await self.player.seek(time) },
+            // Apple Music's favorite: positive = starred. Changing it here stars/unstars the song in Aura too.
+            .feedback(title: "Favorite", shortTitle: "Favorite", status: fav ? .positive : .neutral) { status in
+                await self.player.setFavoriteFromSystem(status == .positive)
+            }.enabled(player.current != nil),
+        ]
+    }
+
+    /// Makes Aura the app shown on the Lock Screen. Only works in the foreground (iOS ignores it in the background).
+    /// Returns false if iOS refused while Aura was in front: then the classic controls take over.
+    func claim() async -> Bool {
+        if session == nil { session = MediaSession(self) }
+        guard let session, !session.isSystemPrimary else { return true }
+        do {
+            try await session.requestToBecomeSystemPrimary()
+            return true
+        } catch {
+            return UIApplication.shared.applicationState != .active
+        }
+    }
+}
+#endif
