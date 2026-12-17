@@ -15,7 +15,7 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
   - background color from the cover, a living background, or plain
   - scrub bar, volume bar, Lyrics, AirPlay with the speaker's name, and Queue
   - ⋯ menu with Share and Delete
-- **Lyrics:** timed karaoke lyrics, word by word where available (from the song's tags or LRCLIB), plain lyrics otherwise. Saved so they work offline
+- **Lyrics:** timed lyrics that light up line by line (from the song's tags or LRCLIB), plain lyrics otherwise. Saved so they work offline
 - **Up Next queue:** inside the player, with shuffle and repeat. Drag the ≡ handles to reorder what's coming up
 - **Playing bars** on the current song's cover, driven by a live FFT of the song
 - **Music Haptics:** like Apple Music's. Each song is prepared once (Settings → Playback → Music Haptics → Prepare songs): Aura analyses the whole file and saves a small haptic track, so every kick, snare, 808 and drop lands within a few milliseconds of the music. Strength is a pop-up menu (Light, Medium, Strong); timing and what to feel are worked out per song. Screen off it plays the stronger hits as the iPhone's own taps. New songs prepare by themselves; unprepared songs use a live version
@@ -33,7 +33,7 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
 
 - `Sources/Player.swift`: playback (`AVAudioPlayer`), queue, shuffle, repeat, gapless/crossfade, lock screen info, listening stats, the library and cover-art caches
 - `Sources/App.swift`: the main screens: song list, mini player, full player, queue and song stats
-- `Sources/Lyrics.swift`: lyrics parsing, the offline lyrics store and the karaoke lyrics view
+- `Sources/Lyrics.swift`: lyrics parsing, the offline lyrics store and the lyrics view
 - `Sources/Stats.swift`: the Listening Stats screen
 - `Sources/Wrapped.swift`: the Wrapped recap
 - `Sources/Settings.swift`: the Settings screen

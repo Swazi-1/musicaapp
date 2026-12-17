@@ -1404,7 +1404,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 return
             }
             // Saved before word timing was read: keep showing them, but ask LRCLIB once more for a karaoke version.
-            let upgrade = saved.map { $0.v == nil && $0.synced != nil } ?? false
+            // Also saved word-timed versions (from 3.1–3.5.2): asked again once, so they're replaced by the normal
+            // line-timed lyrics (a word-timed copy is kept only if LRCLIB has nothing else).
+            let upgrade = saved.map { ($0.v == nil && $0.synced != nil) || (($0.v ?? 0) < 2 && $0.synced?.contains("<") == true) } ?? false
             if self.lyrics?.synced == true, !upgrade { self.lyricsLoading = false; return }
             if let embedded, self.lyrics == nil { self.lyrics = Lyrics(plain: embedded, key: key, online: false) }
             var s = saved
@@ -1413,7 +1415,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             if ask, let fresh = await LyricsStore.fetch(title: t.title, artist: t.artist, duration: duration) {
                 // An upgrade that found nothing timed keeps the old timed lyrics (just marked as asked).
                 if upgrade, fresh.synced == nil, var old = saved {
-                    old.v = 1
+                    old.v = 2
                     s = old
                 } else {
                     s = fresh

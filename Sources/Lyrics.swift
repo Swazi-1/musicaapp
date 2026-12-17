@@ -13,7 +13,7 @@ struct LyricLine: Identifiable, Sendable {
     let time: TimeInterval
     /// Empty = a pause in the singing, shown as "…".
     let text: String
-    /// Word-by-word timing (karaoke), when the lyrics have it; nil = light the whole line at once.
+    /// Word-by-word timing, when the lyrics have it (not shown: lines light up as a whole).
     var words: [Word]? = nil
     /// When the last word ends, if the lyrics say so.
     var wordsEnd: TimeInterval? = nil
@@ -162,8 +162,8 @@ enum LyricsStore {
         var plain: String?
         var instrumental = false
         var checked = Date.now
-        /// 1 = asked since word timing (karaoke) is read from LRCLIB. Older saves (nil) are asked once more.
-        var v: Int? = 1
+        /// 2 = saved since line-timed lyrics are preferred (3.5.3). Older word-timed saves are asked once more.
+        var v: Int? = 2
     }
 
     private struct Record: Decodable {
@@ -227,9 +227,10 @@ enum LyricsStore {
                 // Word timing when there is some (turned into LRC with word stamps), else the usual line timing.
                 // Only for a version of the same length: another version's timing runs out of sync, and saved timed
                 // lyrics are never asked for again. Without a close match only the plain text is kept (asked again later).
-                let words = exact ? r.lyricsfile.flatMap(wordLRC) : nil
+                // Line-by-line lyrics first (Aura lights whole lines); the word-timed version only if that's all there is.
                 let synced = exact ? r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 } : nil
-                return Saved(synced: words ?? synced,
+                let words = exact && synced == nil ? r.lyricsfile.flatMap(wordLRC) : nil
+                return Saved(synced: synced ?? words,
                              plain: r.plainLyrics.flatMap { $0.isEmpty ? nil : $0 },
                              instrumental: r.instrumental ?? false)
             }
@@ -463,8 +464,6 @@ struct LyricsView: View {
             if line.text.isEmpty {
                 PauseDots(start: line.time, end: end, size: size, on: on)
                     .accessibilityHidden(true)
-            } else if let w = line.words, !w.isEmpty {
-                KaraokeLine(words: w, end: line.wordsEnd ?? end, size: size, active: on)
             } else {
                 Text(line.text).font(.system(size: size, weight: .bold))
             }
@@ -532,52 +531,6 @@ struct LyricsView: View {
             following = true
             if active >= 0 { proxy.scrollTo(active, anchor: Self.anchor) }
         }
-    }
-}
-
-/// A karaoke line: one Text (wraps exactly like the plain lines), each word turning bright as it's sung with a
-/// quick fade. Only the line being sung animates; the others are plain text.
-private struct KaraokeLine: View {
-    @Environment(Player.self) private var player
-    let words: [LyricLine.Word]
-    let end: TimeInterval
-    let size: CGFloat
-    let active: Bool
-    /// Every word is lit: the line stops redrawing until a seek or resume.
-    @State private var done = false
-
-    private struct Wake: Equatable { let seek: Int, playing: Bool }
-
-    var body: some View {
-        if active {
-            // 60 fps is plenty for a 0.18 s word fade; uncapped it redrew at 120 Hz on ProMotion screens.
-            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !player.isPlaying || done)) { _ in
-                line(player.lyricsTime)
-            }
-            .task(id: Wake(seek: player.seekCount, playing: player.isPlaying)) {
-                done = false
-                guard player.isPlaying else { return }
-                let wait = (words.last?.time ?? 0) + 0.2 - player.lyricsTime
-                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-                if !Task.isCancelled { done = true }
-            }
-            .id(player.seekCount)
-        } else {
-            Text(words.map(\.text).joined()).font(.system(size: size, weight: .bold))
-        }
-    }
-
-    /// One attributed string, each word with its own brightness. (Nesting styled Texts inside a localized
-    /// interpolation, as before, could draw the whole line empty.)
-    private func line(_ now: TimeInterval) -> Text {
-        var s = AttributedString()
-        for w in words {
-            var part = AttributedString(w.text)
-            let f = min(max((now - w.time) / 0.18, 0), 1)
-            part.foregroundColor = .white.opacity(0.35 + 0.65 * f)
-            s += part
-        }
-        return Text(s).font(.system(size: size, weight: .bold))
     }
 }
 

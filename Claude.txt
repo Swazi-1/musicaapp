@@ -1,16 +1,12 @@
-Aura 3.5.2 (build 32): parts without bass feel right
+Aura 3.5.3 (build 33): lyrics line by line again
 
-Problem
-- Intros and breakdowns without 808 felt weird or empty.
-  - Gas intro (0–12 s) is only a melody/chords sample: almost no taps.
-  - Sprinter breakdown (118–129 s): rap consonants passed as snares, 3.4 random taps a second.
+Change
+- Word-by-word (karaoke) lyrics are gone. Every song's lyrics light up line by line, like before 3.1, so songs with word timing (e.g. Sprinter) behave exactly like the others.
+- The KaraokeLine view was removed (Lyrics.swift).
+- New lyrics downloads from LRCLIB now prefer the normal line-timed version. The word-timed version is only used when LRCLIB has nothing else; its words still show as whole lines.
+- Lyrics already saved keep working: word timing in them is simply ignored.
+- README updated.
 
-Fix: parts with no bass within 2 s now play differently
-- Snares there must be strong (above the song's median snare) and on the 16th-note grid, so vocals don't trigger them. Sprinter's breakdown: 3.4 → 1.5 snares a second, only real drum hits.
-- A soft tap from the music marks the beat: every beat, or every second beat above 100 BPM so fast songs don't feel busy. It uses the closest note/chord attack on the beat, so it follows the music.
-- A gentle swell follows the loudness underneath, only in those parts. Songs with bass keep pure taps and rumbles, so the beat stays clear.
+- Lyrics saved earlier in the word-timed format are downloaded again once (next time the song plays) and replaced by the normal line-timed version. If LRCLIB has only a word-timed version, it is kept and not asked again.
 
-Re-prepare
-- The analysis version went up (4 → 5): Settings → Playback → Music Haptics → Prepare (once).
-
-Version: 3.5.1 (31) → 3.5.2 (32).
+Version: 3.5.2 (32) → 3.5.3 (33).
