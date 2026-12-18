@@ -1,8 +1,9 @@
 import Foundation
 import UserNotifications
 
-/// Like Spotify's monthly recap: once a new month starts, the first time Pulse opens it shows last month's Wrapped by
-/// itself (once, only if you listened that month). A notification on the 1st at 10:00 says it's ready.
+/// Like Spotify's monthly recap: on the 1st, the first time Pulse opens it shows last month's Wrapped by itself
+/// (once, only if you listened that month). Opened first on a later day, it doesn't pop up: it's in Stats.
+/// A notification on the 1st at 10:00 says it's ready.
 /// Opened from Stats, Wrapped works as always.
 @MainActor enum MonthlyWrapped {
     private static let seenKey = "monthlyWrappedSeen"
@@ -17,7 +18,7 @@ import UserNotifications
         d.set(now, forKey: seenKey)
         schedule(stats)
         // First launch with this feature: nothing to catch up on.
-        guard let last, last != now,
+        guard let last, last != now, Calendar.current.component(.day, from: .now) == 1,
               let prev = Calendar.current.date(byAdding: .month, value: -1, to: .now) else { return nil }
         let c = Calendar.current.dateComponents([.year, .month], from: prev)
         guard let y = c.year, let m = c.month, (stats.months[ListenStats.monthKey(prev)]?.seconds ?? 0) >= 60 else { return nil }

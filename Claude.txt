@@ -1,16 +1,8 @@
-Pulse 4.0.4 (build 48): Choose Lyrics
+Pulse 4.0.5 (build 49): monthly Wrapped only on the 1st
 
-Bug: "24's" by JBEE showed the right lyrics at the start, then a German verse. LRCLIB has three versions of the
-same length (2:46): two of them have a German verse from 0:53 to 1:58, the "(Paused)" one is English only. Pulse picked
-by length, so it couldn't tell them apart.
+- Monthly Wrapped popped up the first time Pulse opened in a new month, on any day (opening on the 18th for the first
+  time that month showed it then). Now it pops up only on the 1st, once, as the first-of-the-month notification says.
+- Opened first on a later day: no pop-up. Last month's Wrapped is still in Stats.
 
-Fix
-- Full player → ⋯ → Choose Lyrics: every version LRCLIB has for the song, same length first, timed before plain.
-  Each shows name, artist · album, length · Timed/Not timed (orange when the length doesn't match), and a line from
-  the middle of the song, where versions usually differ. Tap one to use it right away; the current one has a checkmark.
-- Your pick is saved as pinned: Pulse never swaps it for LRCLIB's own pick again. Lyrics search uses it too.
-
-Files: Lyrics.swift (LyricsStore.options, LyricsChooser, Saved.pinned), Player.swift (useLyrics, pinned skips
-re-asking), App.swift (menu item and sheet).
-
-Version: 4.0.3 (47) → 4.0.4 (48).
+Files: MonthlyWrapped.swift, README.
+Version: 4.0.4 (48) → 4.0.5 (49).
