@@ -124,22 +124,6 @@ struct ListenStats: Codable, Sendable {
         }
     }
 
-    /// Adds another set of stats on top of this one (used by Import → Add).
-    mutating func merge(_ o: ListenStats) {
-        since = min(since, o.since)
-        seconds += o.seconds
-        plays += o.plays
-        artists.merge(o.artists, uniquingKeysWith: +)
-        songs.merge(o.songs, uniquingKeysWith: +)
-        songPlays.merge(o.songPlays, uniquingKeysWith: +)
-        days.merge(o.days, uniquingKeysWith: +)
-        firstPlayed.merge(o.firstPlayed, uniquingKeysWith: min)
-        lastPlayed.merge(o.lastPlayed, uniquingKeysWith: max)
-        hours.merge(o.hours, uniquingKeysWith: +)
-        for (k, v) in o.months { months[k, default: Period()].merge(v) }
-        if let a = o.monthsSince { monthsSince = min(monthsSince ?? a, a) }
-    }
-
     /// A deleted song's own numbers go (lifetime totals stay), so a new file with the same name starts from zero.
     mutating func forgetSong(_ name: String) {
         songs[name] = nil
@@ -152,29 +136,6 @@ struct ListenStats: Codable, Sendable {
         }
     }
 
-    /// Readable JSON file for Export.
-    func exported() -> Data {
-        let e = JSONEncoder()
-        e.outputFormatting = [.prettyPrinted, .sortedKeys]
-        e.dateEncodingStrategy = .iso8601
-        return (try? e.encode(self)) ?? Data()
-    }
-
-    /// nil if the file isn't a stats export (any JSON object would decode to empty stats, so those are refused too).
-    static func imported(from data: Data) -> ListenStats? {
-        // A stats export always has at least one of these keys; `{}` would also decode (every field is optional) and
-        // must still be refused. Checking for the keys, not for nonzero totals, accepts a freshly reset profile too.
-        let keys: Set<String> = ["since", "seconds", "plays", "artists", "songs", "songPlays", "days",
-                                 "firstPlayed", "lastPlayed", "hours", "months", "monthsSince"]
-        guard let json = try? JSONSerialization.jsonObject(with: data),
-              let object = json as? [String: Any],
-              object.keys.contains(where: { keys.contains($0) }) else { return nil }
-        let iso = JSONDecoder()
-        iso.dateDecodingStrategy = .iso8601
-        guard let s = (try? iso.decode(ListenStats.self, from: data)) ?? (try? JSONDecoder().decode(ListenStats.self, from: data))
-        else { return nil }
-        return s
-    }
 }
 
 /// Reads every field as optional, so adding a field later can never fail the decode and wipe someone's lifetime stats.
@@ -233,8 +194,22 @@ enum Artwork {
     /// Where the saved covers live, for Settings → Storage.
     static var folder: URL { diskDir }
 
+    /// File name → hashed prefix. Worked out once per song: `anySmall` checks up to 10 sizes on every song change.
+    nonisolated(unsafe) private static var prefixes: [String: String] = [:]
+    private static let hex = Array("0123456789abcdef".utf8)
+
     private static func diskPrefix(_ url: URL) -> String {
-        SHA256.hash(data: Data(url.lastPathComponent.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        let n = url.lastPathComponent
+        if let p = lock.withLock({ prefixes[n] }) { return p }
+        var out = [UInt8]()
+        out.reserveCapacity(24)
+        for b in SHA256.hash(data: Data(n.utf8)).prefix(12) {
+            out.append(hex[Int(b >> 4)])
+            out.append(hex[Int(b & 0x0f)])
+        }
+        let p = String(decoding: out, as: UTF8.self)
+        lock.withLock { prefixes[n] = p }
+        return p
     }
 
     private static func diskURL(_ url: URL, _ px: CGFloat) -> URL {
@@ -324,10 +299,28 @@ enum Artwork {
         return (UIImage(cgImage: cg), true)
     }
 
-    /// Big art for the player plus a background color taken from it, both made off the main thread.
-    static func forPlayer(_ url: URL) async -> (UIImage?, Color) {
-        guard let img = await load(url, px: 1000) else { return (nil, defaultBackground) }
-        return (img, background(of: img))
+    /// Big art for the player plus its colors, all made off the main thread.
+    static func forPlayer(_ url: URL) async -> UIImage? {
+        guard let img = await load(url, px: 1000) else { return nil }
+        _ = shades(of: img)
+        return img
+    }
+
+    /// A cover's background color and 3×3 mesh colors, worked out once per image and kept with it
+    /// (a song change with the cover already in memory then does no drawing on the main thread).
+    final class Shades: Sendable {
+        let background: Color
+        let palette: [Color]
+        init(background: Color, palette: [Color]) { self.background = background; self.palette = palette }
+    }
+
+    nonisolated(unsafe) private static let shadesKey = UnsafeRawPointer(UnsafeMutableRawPointer.allocate(byteCount: 1, alignment: 1))
+
+    static func shades(of img: UIImage) -> Shades {
+        if let s = objc_getAssociatedObject(img, shadesKey) as? Shades { return s }
+        let s = Shades(background: background(of: img), palette: palette(of: img))
+        objc_setAssociatedObject(img, shadesKey, s, .OBJC_ASSOCIATION_RETAIN)
+        return s
     }
 
     /// Averages the art down to 8×8 pixels, then keeps the hue but caps brightness so white text stays readable.
@@ -413,19 +406,14 @@ struct StorageBreakdown: Sendable {
 final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var tracks: [Track] = []
     private(set) var current: Track?
-    /// Music Haptics follows every play/pause (also from the lock screen, where no view redraws).
     private(set) var isPlaying = false {
-        didSet {
-            guard isPlaying != oldValue else { return }
-            syncHaptics()
-            if isPlaying { claimNowPlaying() }
-        }
+        didSet { if isPlaying, !oldValue { claimNowPlaying() } }
     }
     /// iOS 27: the Now Playing framework runs the Lock Screen (with a Favorite control). Kept as AnyObject so this
     /// file still builds without iOS 27 types; nil = the classic MPNowPlayingInfoCenter code below is in charge.
     @ObservationIgnored private var nowPlayingBridge: AnyObject?
-    /// Setting the cover also sets the 3×3 colors the player's living background is made of.
-    private(set) var art: UIImage? { didSet { palette = art.map { Artwork.palette(of: $0) } ?? Artwork.defaultPalette } }
+    /// Set through `show(_:)`, which also sets the colors made from it.
+    private(set) var art: UIImage?
     /// Nine colors from the cover, row by row (top left first), for the moving background in the full player.
     private(set) var palette = Artwork.defaultPalette
     private(set) var background = Artwork.defaultBackground
@@ -476,8 +464,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var importTail: Task<Void, Never>?
     /// One writer at a time, so two quick library changes can't land on disk in the wrong order.
     @ObservationIgnored private var librarySaveTask: Task<Void, Never>?
-    /// Serial writer for queue.json: encoding a shuffled whole-library order is not main-actor work.
-    @ObservationIgnored private let queueSaver = DispatchQueue(label: "Pulse.queue-save", qos: .utility)
+    /// One serial queue for stats.json and queue.json. Each file has a latest-wins writer: skipping through ten songs
+    /// encodes and writes each file once instead of ten times, and a flush still waits for both.
+    nonisolated private static let saver = DispatchQueue(label: "Pulse.queue-save", qos: .utility)
+    nonisolated private static let queueURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("queue.json", isDirectory: false)
+    @ObservationIgnored private let statsWriter = LatestWriter<ListenStats>(queue: Player.saver) { $0.save() }
+    @ObservationIgnored private let queueWriter = LatestWriter<QueueSnapshot>(queue: Player.saver) { $0.write(to: Player.queueURL) }
     @ObservationIgnored private var positionTask: Task<Void, Never>?
     /// Seconds already counted towards a play for the song restored at launch, so a relaunch mid-song doesn't count it twice.
     @ObservationIgnored private var resumedListening: (name: String, seconds: Double)?
@@ -563,6 +556,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         // Long-form audio is Apple's setting for music apps (proper AirPlay 2 behavior).
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
         useModernNowPlaying()
+        // Music Haptics was removed (3.6): its saved tracks and settings go.
+        let fm = FileManager.default
+        let haptics = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Haptics", isDirectory: true)
+        if fm.fileExists(atPath: haptics.path) { try? fm.removeItem(at: haptics) }
+        for k in ["musicHaptics", "musicHapticsPaused", "musicHapticsStrength"] { UserDefaults.standard.removeObject(forKey: k) }
         observeSession()
         // Show the saved song list on the very first frame, then check the folder for changes.
         if let data = try? Data(contentsOf: libraryFile),
@@ -659,8 +657,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             let names = Set(removed.map(\.lastPathComponent))
             for name in names {
                 LyricsStore.forget(name)
+                LyricsIndex.shared.forget(name)
                 stats.forgetSong(name)
-                HapticPrep.shared.forget(name)
             }
             let favoriteCount = favorites.count
             favorites.subtract(names)
@@ -722,18 +720,24 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// player (and lock screen) holds its own image, so without this it kept the old cover until the next song.
     private func refreshCurrentArtwork() {
         guard let t = current else { return }
-        art = Artwork.anySmall(t.url)
-        background = art.map { Artwork.background(of: $0) } ?? Artwork.defaultBackground
+        show(Artwork.anySmall(t.url))
         lockArt = Artwork.nowPlaying(art ?? Artwork.placeholder)
         updateNowPlaying()
         Task {
-            let (img, bg) = await Artwork.forPlayer(t.url)
+            let img = await Artwork.forPlayer(t.url)
             guard current?.url == t.url else { return }
-            art = img
-            background = bg
+            show(img)
             lockArt = Artwork.nowPlaying(img ?? Artwork.placeholder)
             updateNowPlaying()
         }
+    }
+
+    /// The cover and the colors made from it (cached with the image, so usually no drawing here).
+    private func show(_ img: UIImage?) {
+        let s = img.map { Artwork.shades(of: $0) }
+        art = img
+        palette = s?.palette ?? Artwork.defaultPalette
+        background = s?.background ?? Artwork.defaultBackground
     }
 
     nonisolated static func load(_ url: URL) async -> Track {
@@ -759,17 +763,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func performImport(_ urls: [URL]) async {
         let d = dir
-        let known = Set(tracks.map(\.url))
         let (skipped, replaced) = await Task.detached(priority: .userInitiated) { await Self.copyIn(urls, to: d) }.value
-        defer {
-            // Music Haptics on: new and replaced songs prepare quietly in the background (no sheet).
-            let redo = Set(replaced)
-            for name in redo { HapticPrep.shared.forget(name) }
-            if UserDefaults.standard.bool(forKey: "musicHaptics") {
-                HapticPrep.shared.prepare(tracks.filter { !known.contains($0.url) || redo.contains($0.url.lastPathComponent) },
-                                          quiet: true)
-            }
-        }
+        // A replaced song is indexed again (its lyrics may differ).
+        for name in replaced { LyricsIndex.shared.forget(name) }
         if !replaced.isEmpty {
             // A new version of a song: its cover, tags and lyrics are read again (it keeps its place, plays and favorite).
             Artwork.forget(replaced.map { dir.appendingPathComponent($0, isDirectory: false) })
@@ -785,7 +781,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             await reload()
         }
         guard !skipped.isEmpty else { return }
-        let kinds = "Aura plays MP3, AAC (M4A, M4B), WAV, AIFF, FLAC and CAF files."
+        let kinds = "Pulse plays MP3, AAC (M4A, M4B), WAV, AIFF, FLAC and CAF files."
         importNotice = skipped.count == 1 ? "“\(skipped[0])” couldn't be added. \(kinds)"
             : "\(skipped.count) files couldn't be added (\(skipped.prefix(3).joined(separator: ", "))\(skipped.count > 3 ? "…" : "")). \(kinds)"
     }
@@ -807,7 +803,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             b.songs = files.reduce(Int64(0)) { $0 + Self.bytes(of: $1) }
             b.artwork = Self.bytes(in: art)
             b.lyrics = Self.bytes(in: lyrics)
-            b.data = Self.bytes(of: queue) + Self.bytes(of: library) + Self.bytes(of: ListenStats.file) + HapticStore.bytes()
+            b.data = Self.bytes(of: queue) + Self.bytes(of: library) + Self.bytes(of: ListenStats.file)
             return b
         }.value
     }
@@ -1025,7 +1021,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         stats.forgetSong(t.url.lastPathComponent)
         saveStats()
         LyricsStore.forget(t.url.lastPathComponent)
-        HapticPrep.shared.forget(t.url.lastPathComponent)
+        LyricsIndex.shared.forget(t.url.lastPathComponent)
         pruneLists()
         // Like skipping: the queue or the list carries on (paused if it was paused) instead of everything stopping.
         if wasCurrent, !advance(autoplay: wasPlaying) { stop() }
@@ -1230,23 +1226,21 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         // the lock screen. Otherwise the placeholder shows while it loads: never the previous song's cover.
         let hit = Artwork.cached(t.url, px: 1000)
         if let hit {
-            art = hit
-            background = hit.map { Artwork.background(of: $0) } ?? Artwork.defaultBackground
+            show(hit)
             lockArt = Artwork.nowPlaying(hit ?? Artwork.placeholder)
         } else {
             // Not in memory (iOS empties it while the app is in the background): a small copy saved for the song list
             // stands in for the moment the big one takes to load, instead of a one-frame flash of the no-cover placeholder.
-            art = Artwork.anySmall(t.url)
-            if let art { background = Artwork.background(of: art) }
+            // Without one, the colors stay on the last song's until the cover is read (no flash to gray and back).
+            if let small = Artwork.anySmall(t.url) { show(small) } else { art = nil }
             lockArt = nil
         }
         updateNowPlaying()
         if hit == nil {
             Task {
-                let (img, bg) = await Artwork.forPlayer(t.url)
+                let img = await Artwork.forPlayer(t.url)
                 guard current == t else { return }
-                art = img
-                background = bg
+                show(img)
                 lockArt = Artwork.nowPlaying(img ?? Artwork.placeholder)
                 updateNowPlaying()
             }
@@ -1420,7 +1414,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 } else {
                     s = fresh
                 }
-                if let s { await LyricsStore.save(s, key) }
+                if let s {
+                    await LyricsStore.save(s, key)
+                    // Already indexed songs get the new lyrics (no new songs are added here: that's Settings' job).
+                    LyricsIndex.shared.update(key, s.synced ?? s.plain)
+                }
             }
             guard !Task.isCancelled, self.lyricsFor == key else { return }
             if let sy = s?.synced, let l = Lyrics(synced: sy, key: key) {
@@ -1491,25 +1489,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// Encodes and writes the stats off the main thread (a big library makes this JSON large), on the same serial queue
     /// as queue.json, so saves land in order and saveState's flush also waits for the last one.
-    private func saveStats() {
-        let s = stats
-        queueSaver.async { s.save() }
-    }
-
-    func importStats(_ s: ListenStats, merge: Bool) {
-        logListening()
-        if merge {
-            stats.merge(s)
-        } else {
-            stats = s
-            // The playing song starts its play threshold again instead of adding a play onto the imported numbers.
-            listenedThisSong = 0
-            resumedListening = nil
-            UserDefaults.standard.removeObject(forKey: "listenedSeconds")
-            UserDefaults.standard.removeObject(forKey: "listenedSong")
-        }
-        saveStats()
-    }
+    private func saveStats() { statsWriter.submit(stats) }
 
     func resetStats() {
         stats = ListenStats()
@@ -1597,23 +1577,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     /// Bumped on every seek so the paused progress bar redraws (its timer is stopped while paused).
-    /// Bumped on every song start and seek, so Music Haptics jumps along too (lock screen and headphone buttons included).
-    private(set) var seekCount = 0 { didSet { syncHaptics() } }
-    /// Music Haptics switched on and not paused (the Lock Screen star shows this).
-    private(set) var hapticsOn = UserDefaults.standard.bool(forKey: "musicHaptics") && !UserDefaults.standard.bool(forKey: "musicHapticsPaused")
-
-    /// Points Music Haptics at the song and spot you're hearing, or stops it. Also called when its settings change.
-    func syncHaptics() {
-        let d = UserDefaults.standard
-        let on = d.bool(forKey: "musicHaptics") && !d.bool(forKey: "musicHapticsPaused")
-        if hapticsOn != on { hapticsOn = on }
-        guard on, isPlaying, let u = current?.url else {
-            MusicHaptics.shared.stop()
-            return
-        }
-        MusicHaptics.shared.follow(u, at: max(0, time - outputLatency),
-                                   inBackground: UIApplication.shared.applicationState == .background)
-    }
+    private(set) var seekCount = 0
 
     @ObservationIgnored private var seekID = 0
 
@@ -1667,12 +1631,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         audio = nil
         current = nil
         isPlaying = false
-        art = nil
+        show(nil)
         lyricsTask?.cancel()
         lyricsFor = nil
         lyrics = nil
         lyricsLoading = false
-        background = Artwork.defaultBackground
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         saveState(flush: false)
         releaseSession()
@@ -1779,45 +1742,18 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 d.set(self.time, forKey: "lastTime")
                 d.set(self.listenedThisSong, forKey: "listenedSeconds")
                 d.set(t.url.lastPathComponent, forKey: "listenedSong")
-                self.syncHaptics()
             }
         }
     }
 
-    /// Playing Next, the list being played (favorites, search, your dragged order) and the shuffle order, by file name,
-    /// so a relaunch carries on exactly where it was instead of only on the same song.
-    private struct SavedQueue: Codable {
-        var upNext: [String]
-        var context: [String]?
-        var followsLibrary: Bool
-        var shuffled: [String]
-        var anchor: String?
-    }
-
-    @ObservationIgnored private let queueFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("queue.json", isDirectory: false)
+    @ObservationIgnored private let queueFile = Player.queueURL
 
     private func saveQueue(flush: Bool = false) {
-        // Encode a snapshot on a serial background queue: with shuffle on, or a whole-library custom sort, this can
-        // be every file name in the library. `flush` is used when the app is going to the background, where a
-        // detached write might not get a chance to finish.
-        let next = upNext
-        let list = context
-        let follows = contextFollowsLibrary
-        let order = shuffle ? shuffled : []
-        let anchor = self.anchor
-        let file = queueFile
-        let write = {
-            let name = { (t: Track) -> String in t.url.lastPathComponent }
-            let q = SavedQueue(upNext: next.map(name), context: list?.map(name), followsLibrary: follows,
-                               shuffled: order.map(name), anchor: anchor.map(name))
-            try? JSONEncoder().encode(q).write(to: file, options: .atomic)
-        }
-        if flush {
-            queueSaver.sync(execute: write)
-        } else {
-            queueSaver.async(execute: write)
-        }
+        // A snapshot (copy-on-write, no copying here) is encoded on the background queue: with shuffle on, or a
+        // whole-library custom sort, it can be every file name in the library. `flush` is used when the app is going
+        // to the background, where a detached write might not get a chance to finish.
+        queueWriter.submit(QueueSnapshot(upNext: upNext, context: context, followsLibrary: contextFollowsLibrary,
+                                         shuffled: shuffle ? shuffled : [], anchor: anchor), flush: flush)
     }
 
     /// True if a saved shuffle order came back (then it isn't reshuffled).
@@ -1877,12 +1813,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         setupRemote()
     }
 
-    /// Asks iOS to show Aura on the Lock Screen (only works while Aura is in front, so it's asked again on every play).
+    /// Asks iOS to show Pulse on the Lock Screen (only works while Pulse is in front, so it's asked again on every play).
     private func claimNowPlaying() {
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let b = nowPlayingBridge as? NowPlayingBridge {
             Task {
-                // Refused with Aura in front: the classic controls take over for good, so the Lock Screen never goes empty.
+                // Refused with Pulse in front: the classic controls take over for good, so the Lock Screen never goes empty.
                 if await !b.claim() { self.fallBackToClassicNowPlaying() }
             }
         }
@@ -1896,13 +1832,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         updateNowPlaying()
     }
 
-    /// The Lock Screen's star (iOS 27): Music Haptics on or off. On also switches the feature on in Settings;
-    /// off only pauses it, like the icon in the player.
-    func setHapticsFromSystem(_ on: Bool) {
-        let d = UserDefaults.standard
-        if on { d.set(true, forKey: "musicHaptics") }
-        d.set(!on, forKey: "musicHapticsPaused")
-        syncHaptics()
+    /// The Lock Screen's star (iOS 27): favorites the playing song.
+    func setFavoriteFromSystem(_ on: Bool) {
+        guard let t = current, isFavorite(t) != on else { return }
+        toggleFavorite(t)
+        Haptic.success()
     }
 
     private func updateNowPlaying() {
@@ -2001,6 +1935,65 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 }
 
+/// Playing Next, the list being played (favorites, search, your dragged order) and the shuffle order, by file name,
+/// so a relaunch carries on exactly where it was instead of only on the same song.
+fileprivate struct SavedQueue: Codable {
+    var upNext: [String]
+    var context: [String]?
+    var followsLibrary: Bool
+    var shuffled: [String]
+    var anchor: String?
+}
+
+/// The queue as it is when saved; turned into file names and JSON on the save queue.
+fileprivate struct QueueSnapshot: Sendable {
+    let upNext: [Track]
+    let context: [Track]?
+    let followsLibrary: Bool
+    let shuffled: [Track]
+    let anchor: Track?
+
+    func write(to file: URL) {
+        let name = { (t: Track) -> String in t.url.lastPathComponent }
+        let q = SavedQueue(upNext: upNext.map(name), context: context?.map(name), followsLibrary: followsLibrary,
+                           shuffled: shuffled.map(name), anchor: anchor.map(name))
+        try? JSONEncoder().encode(q).write(to: file, options: .atomic)
+    }
+}
+
+/// Latest-wins background writer: while a save waits its turn, newer values replace it, so a burst of changes is
+/// encoded and written once. Writes run in order on the given serial queue; `flush` returns once the newest is on disk.
+final class LatestWriter<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: Value?
+    private let queue: DispatchQueue
+    private let write: @Sendable (Value) -> Void
+
+    init(queue: DispatchQueue, write: @escaping @Sendable (Value) -> Void) {
+        self.queue = queue
+        self.write = write
+    }
+
+    func submit(_ value: Value, flush: Bool = false) {
+        // A drain is already queued whenever something is pending: only the first value of a burst queues one.
+        let idle = lock.withLock { () -> Bool in
+            let was = pending == nil
+            pending = value
+            return was
+        }
+        if idle { queue.async { self.drain() } }
+        if flush { queue.sync { self.drain() } }
+    }
+
+    private func drain() {
+        let v = lock.withLock { () -> Value? in
+            defer { pending = nil }
+            return pending
+        }
+        if let v { write(v) }
+    }
+}
+
 /// Splits a short slice of the song into 7 frequency bands (bass → treble) with an FFT, for the playing wave.
 /// Like the lock screen's: every band is measured against the loudest one lately, so a band with little in it (no bass
 /// in an intro) shrinks to a dot and grows when the beat comes in, instead of every bar always jumping to the top.
@@ -2031,7 +2024,7 @@ final class Spectrum: @unchecked Sendable {
 
     init() { vDSP_hann_window(&window, vDSP_Length(Self.n), Int32(vDSP_HANN_NORM)) }
 
-    /// Band energies in dB at that spot, without the bars' smoothing (Music Haptics finds the beats in these).
+    /// Band energies in dB at that spot, without the bars' smoothing.
     func rawDB(url u: URL, at time: TimeInterval) -> [Float]? { analyze(u, time) ? db : nil }
 
     func levels(url u: URL, at time: TimeInterval) -> [Float]? {

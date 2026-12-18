@@ -16,7 +16,6 @@ struct SettingsView: View {
     @AppStorage("alwaysShuffle") private var alwaysShuffle = false
     @AppStorage("crossfade") private var crossfade = 0.0
     @AppStorage("haptics") private var haptics = true
-    @AppStorage("musicHaptics") private var musicHaptics = false
     @AppStorage("coverColor") private var coverColor = true
     @AppStorage("livingBackground") private var living = true
     @State private var storage: Int64?
@@ -37,11 +36,6 @@ struct SettingsView: View {
                         SettingsCard {
                             SettingsToggle(icon: "shuffle", colors: [.orange, .pink], title: "Always Shuffle",
                                            subtitle: "Every song you tap plays shuffled", isOn: $alwaysShuffle)
-                            if MusicHaptics.supported {
-                                CardDivider()
-                                NavigationLink { MusicHapticsView() } label: { HapticsSettingsRow(on: musicHaptics) }
-                                    .buttonStyle(.plain)
-                            }
                             CardDivider()
                             CrossfadeControl(seconds: $crossfade)
                         }
@@ -66,23 +60,9 @@ struct SettingsView: View {
                         }
                     }
 
-                    SettingsGroup("Backup") {
-                        NavigationLink { BackupView() } label: {
-                            HStack(spacing: 14) {
-                                IconTile(systemImage: "archivebox.fill", colors: [.orange, .yellow])
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Listening Stats Backup").foregroundStyle(.primary)
-                                    Text("Export or import your stats").font(.footnote).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 14)
-                            .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
-                            .contentShape(.rect)
-                        }
-                        .buttonStyle(CardPressStyle())
+                    SettingsGroup("Search") {
+                        NavigationLink { LyricsSearchView() } label: { LyricsSearchRow() }
+                            .buttonStyle(CardPressStyle())
                     }
 
                     SettingsGroup("Library") {
@@ -148,96 +128,6 @@ struct SettingsView: View {
 }
 
 // MARK: - Backup
-
-/// Settings → Backup: its own page for saving and bringing back listening stats.
-private struct BackupView: View {
-    @Environment(Player.self) private var player
-    @State private var exporting = false
-    @State private var exportDoc: StatsDocument?
-    @State private var importing = false
-    @State private var readingImport = false
-    @State private var pendingImport: ListenStats?
-    @State private var importFailed = false
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                SettingsGroup("Listening Stats", footer: "Export saves your listening stats as a file (Files, iCloud Drive, AirDrop). Import brings them back, on this iPhone or a new one.") {
-                HStack(spacing: 12) {
-                    Button {
-                        player.logListening()
-                        exportDoc = StatsDocument(data: player.stats.exported())
-                        exporting = true
-                    } label: {
-                        ActionTile(icon: "square.and.arrow.up", title: "Export Stats", subtitle: "Save a backup file")
-                    }
-                    .buttonStyle(CardPressStyle())
-                    .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .json,
-                                  defaultFilename: "Aura Listening Stats \(Date.now.formatted(.iso8601.year().month().day())).json") { r in
-                        if case .success = r { Haptic.success() }
-                    }
-
-                    Button { importing = true } label: {
-                        ActionTile(icon: "square.and.arrow.down", title: "Import Stats", subtitle: "Add to or replace yours")
-                    }
-                    .buttonStyle(CardPressStyle())
-                    .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .plainText]) { r in
-                        guard case .success(let url) = r else { return }
-                        Task { @MainActor in
-                            pendingImport = nil
-                            importFailed = false
-                            readingImport = true
-                            // The file can be in iCloud: read and parse it off the main thread.
-                            let parsed = await Task.detached(priority: .userInitiated) { () async -> ListenStats? in
-                                let ok = url.startAccessingSecurityScopedResource()
-                                defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                                guard let data = try? Data(contentsOf: url) else { return nil }
-                                return ListenStats.imported(from: data)
-                            }.value
-                            readingImport = false
-                            if let parsed { pendingImport = parsed } else { importFailed = true }
-                        }
-                    }
-                }
-
-                // The review stays right under the two buttons, so it can't be lost while the file picker closes.
-                if readingImport {
-                    HStack(spacing: 12) {
-                        ProgressView()
-                        Text("Reading file…").font(.footnote).foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 6)
-                } else if let pending = pendingImport {
-                    ImportReview(stats: pending) {
-                        player.importStats(pending, merge: true)
-                        pendingImport = nil
-                        Haptic.success()
-                    } replace: {
-                        player.importStats(pending, merge: false)
-                        pendingImport = nil
-                        Haptic.success()
-                    } cancel: {
-                        pendingImport = nil
-                    }
-                } else if importFailed {
-                    Label("That file isn't a listening stats export.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .padding(.horizontal, 4)
-                }
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 6)
-            .padding(.bottom, 30)
-            .animation(.smooth, value: pendingImport == nil)
-        }
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle("Backup")
-        .onAppear { player.logListening() }
-    }
-}
 
 // MARK: - Building blocks
 
@@ -568,30 +458,6 @@ private struct PlayerPreview: View {
 
 // MARK: - Tiles
 
-struct ActionTile: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Color.pulse)
-                .frame(width: 40, height: 40)
-                .background(Color.pulse.opacity(0.15), in: .circle)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
-        .contentShape(.rect(cornerRadius: 20))
-    }
-}
-
 struct LibraryStat: View {
     let icon: String
     let value: String
@@ -827,7 +693,7 @@ private struct AboutFooter: View {
                 .frame(width: 56, height: 56)
                 .clipShape(.rect(cornerRadius: 13, style: .continuous))
                 .accessibilityHidden(true)
-            Text("Aura").font(.headline)
+            Text("Pulse").font(.headline)
             Text("Version \(version)").font(.footnote).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
@@ -942,7 +808,7 @@ private struct StorageHero: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Label("Used by Aura", systemImage: "internaldrive.fill")
+            Label("Used by Pulse", systemImage: "internaldrive.fill")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white.opacity(0.85))
             Text(total.formatted(.byteCount(style: .file)))
@@ -999,54 +865,3 @@ private struct StorageBar: View {
 
 // MARK: - Import review
 
-/// Shown right under the Import button once a stats file is read, so importing never depends on a dialog
-/// surviving the file picker's dismissal.
-private struct ImportReview: View {
-    @Environment(Player.self) private var player
-    let stats: ListenStats
-    let add: () -> Void
-    let replace: () -> Void
-    let cancel: () -> Void
-    @State private var confirmReplace = false
-
-    /// A backup of these same stats (same start date): Add would count everything twice.
-    private var sameStats: Bool { abs(stats.since.timeIntervalSince(player.stats.since)) < 1 }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                IconTile(systemImage: "arrow.down.doc.fill", colors: [.green, .teal])
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Ready to Import")
-                    Text(sameStats ? "This is a backup of your current stats: adding it would count everything twice."
-                                   : "\(StatsView.time(stats.seconds)) of listening · \(stats.plays) plays")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
-            }
-            HStack(spacing: 10) {
-                Button("Cancel", action: cancel)
-                    .buttonStyle(.bordered)
-                    .tint(.secondary)
-                Spacer(minLength: 0)
-                Button("Replace") { confirmReplace = true }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .confirmationDialog("Replace your listening stats?", isPresented: $confirmReplace, titleVisibility: .visible) {
-                        Button("Replace", role: .destructive, action: replace)
-                    } message: {
-                        Text("Your current stats are swapped for this file's. This can't be undone.")
-                    }
-                Button("Add", action: add)
-                    .disabled(sameStats)
-                    .buttonStyle(.borderedProminent)
-                    .tint(.pulse)
-                    // Graphite is white in Dark Mode: the label then takes the background color so it stays readable.
-                    .foregroundStyle(Theme.shared.accent == .mono ? Color(.systemBackground) : .white)
-            }
-        }
-        .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
-    }
-}

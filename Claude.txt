@@ -1,12 +1,9 @@
-Aura 3.5.3 (build 33): lyrics line by line again
+Pulse 4.0.1 (build 45): back to Pulse
 
-Change
-- Word-by-word (karaoke) lyrics are gone. Every song's lyrics light up line by line, like before 3.1, so songs with word timing (e.g. Sprinter) behave exactly like the others.
-- The KaraokeLine view was removed (Lyrics.swift).
-- New lyrics downloads from LRCLIB now prefer the normal line-timed version. The word-timed version is only used when LRCLIB has nothing else; its words still show as whole lines.
-- Lyrics already saved keep working: word timing in them is simply ignored.
-- README updated.
+- The app is called Pulse again: Home Screen name, Settings, notifications, messages, the "Pulse Addict" trophy,
+  the lyrics request name and the README.
+- The original "p" icon is back (AppIcon.icon with p.svg), and the logo in Settings matches it again.
+- Everything else from 4.0.0 stays: the player growing out of the mini player, swipe the cover to skip, and the
+  top bar tucking away while scrolling on iOS 27.
 
-- Lyrics saved earlier in the word-timed format are downloaded again once (next time the song plays) and replaced by the normal line-timed version. If LRCLIB has only a word-timed version, it is kept and not asked again.
-
-Version: 3.5.2 (32) → 3.5.3 (33).
+Version: 4.0.0 (44) → 4.0.1 (45).

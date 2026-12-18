@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 // MARK: - Lyrics model
@@ -227,7 +228,7 @@ enum LyricsStore {
                 // Word timing when there is some (turned into LRC with word stamps), else the usual line timing.
                 // Only for a version of the same length: another version's timing runs out of sync, and saved timed
                 // lyrics are never asked for again. Without a close match only the plain text is kept (asked again later).
-                // Line-by-line lyrics first (Aura lights whole lines); the word-timed version only if that's all there is.
+                // Line-by-line lyrics first (Pulse lights whole lines); the word-timed version only if that's all there is.
                 let synced = exact ? r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 } : nil
                 let words = exact && synced == nil ? r.lyricsfile.flatMap(wordLRC) : nil
                 return Saved(synced: synced ?? words,
@@ -335,7 +336,7 @@ enum LyricsStore {
         c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         guard let url = c.url else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 12)
-        req.setValue("Aura/3.0 (iOS music player)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Pulse/3.0 (iOS music player)", forHTTPHeaderField: "User-Agent")
         guard let r = try? await URLSession.shared.data(for: req),
               (r.1 as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return try? JSONDecoder().decode([Record].self, from: r.0)
@@ -460,30 +461,32 @@ struct LyricsView: View {
     private func row(_ line: LyricLine, _ end: TimeInterval, _ proxy: ScrollViewProxy) -> some View {
         let on = line.id == active || line.id == held
         let away = CGFloat(min(abs(line.id - active), 3))
-        return Group {
-            if line.text.isEmpty {
-                PauseDots(start: line.time, end: end, size: size, on: on)
-                    .accessibilityHidden(true)
-            } else {
-                Text(line.text).font(.system(size: size, weight: .bold))
-            }
-        }
-        .foregroundStyle(.white.opacity(on ? 1 : 0.32))
-        .blur(radius: following && !on ? away * 0.8 : 0)
-        // The dots don't take part in the line's grow-in: that read as a bounce when a pause starts.
-        .scaleEffect(on || line.text.isEmpty ? 1 : 0.97, anchor: .leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 12)
-        .contentShape(.rect)
-        .id(line.id)
-        .onTapGesture {
+        // Like Apple Music: tap a line to play from it (also while paused). A soft highlight shows while pressed.
+        return Button {
             resume?.cancel()
             following = true
+            Haptic.select()
             player.seek(line.time)
-            // Like Apple Music: tapping a line while paused plays from it.
             if !player.isPlaying { player.resume(true) }
+        } label: {
+            Group {
+                if line.text.isEmpty {
+                    PauseDots(start: line.time, end: end, size: size, on: on)
+                        .accessibilityHidden(true)
+                } else {
+                    Text(line.text).font(.system(size: size, weight: .bold))
+                }
+            }
+            .foregroundStyle(.white.opacity(on ? 1 : 0.32))
+            .blur(radius: following && !on ? away * 0.8 : 0)
+            // The dots don't take part in the line's grow-in: that read as a bounce when a pause starts.
+            .scaleEffect(on || line.text.isEmpty ? 1 : 0.97, anchor: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 12)
+            .contentShape(.rect)
         }
-        .accessibilityAddTraits(.isButton)
+        .buttonStyle(LyricPress())
+        .id(line.id)
         .accessibilityHint("Plays from this line")
     }
 
@@ -572,5 +575,207 @@ private struct PauseDots: View {
         }
         // A seek while paused doesn't tick the (paused) timeline: rebuild once so dots that were already sung disappear.
         .id(player.seekCount)
+    }
+}
+
+/// Apple Music's lyric press: a soft rounded highlight behind the whole line while your finger is on it.
+private struct LyricPress: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(.white.opacity(configuration.isPressed ? 0.1 : 0))
+                    .padding(.horizontal, -12)
+            }
+            .animation(.easeOut(duration: configuration.isPressed ? 0.08 : 0.3), value: configuration.isPressed)
+    }
+}
+
+// MARK: - Search by lyrics
+
+/// Lyrics search: every indexed song's lyric lines (timestamps removed), saved in one file so nothing has to be
+/// rebuilt at launch. Indexing only runs when you start it in Settings → Lyrics Search (battery: no background work).
+@MainActor @Observable
+final class LyricsIndex {
+    static let shared = LyricsIndex()
+
+    /// Song file name → its lines. An empty list = indexed, but the song has no lyrics (instrumental, none found).
+    private var lines: [String: [String]] = [:] { didSet { version &+= 1 } }
+    /// Song file name → its lines folded (no case, no accents) and joined: one quick plain search per song per keystroke,
+    /// instead of a slow locale-aware compare on every line of every song.
+    @ObservationIgnored private var folded: [String: String] = [:]
+    /// Bumped on every change, so the library's search can keep its last result until something changed.
+    private(set) var version = 0
+    private var loaded = false
+
+    // The indexing run (Settings).
+    private(set) var running = false
+    private(set) var paused = false
+    private(set) var finished = false
+    private(set) var done = 0
+    private(set) var total = 0
+    private(set) var bytes: Int64 = 0
+    var showSheet = false
+    @ObservationIgnored private var work: Task<Void, Never>?
+
+    private static let file: URL = {
+        var u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LyricsSearch.json", isDirectory: false)
+        var v = URLResourceValues()
+        v.isExcludedFromBackup = true
+        try? u.setResourceValues(v)
+        return u
+    }()
+
+    /// Reads the saved index once (a small file, off the main thread).
+    func load() async {
+        guard !loaded else { return }
+        loaded = true
+        let u = Self.file
+        // Folded for search in the same background pass, so the first keystroke doesn't do it on the main thread.
+        let (saved, fold, size) = await Task.detached(priority: .utility) { () -> ([String: [String]], [String: String], Int64) in
+            let d = try? Data(contentsOf: u)
+            let s = (d.flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) }) ?? [:]
+            return (s, s.mapValues(Self.fold), Int64(d?.count ?? 0))
+        }.value
+        // Songs indexed meanwhile (a played song's update) keep their newer lines.
+        var merged = lines
+        for (k, v) in saved where merged[k] == nil {
+            merged[k] = v
+            folded[k] = fold[k]
+        }
+        lines = merged
+        bytes = size
+    }
+
+    private nonisolated static func fold(_ l: [String]) -> String { l.joined(separator: "\n").searchFolded }
+
+    private func set(_ key: String, _ l: [String]) {
+        lines[key] = l
+        folded[key] = Self.fold(l)
+    }
+
+    private func save() async {
+        let snapshot = lines, u = Self.file
+        bytes = await Task.detached(priority: .utility) { () -> Int64 in
+            guard let d = try? JSONEncoder().encode(snapshot) else { return 0 }
+            try? d.write(to: u, options: .atomic)
+            return Int64(d.count)
+        }.value
+    }
+
+    func indexedCount(_ tracks: [Track]) -> Int { tracks.reduce(0) { $0 + (lines[$1.url.lastPathComponent] != nil ? 1 : 0) } }
+    func missing(_ tracks: [Track]) -> [Track] { tracks.filter { lines[$0.url.lastPathComponent] == nil } }
+
+    /// The first line of that song's lyrics containing `q`, which must already be `searchFolded` (case and accents ignored).
+    func line(_ key: String, folded q: String) -> String? {
+        // Most songs don't match: one plain search over the whole song rules them out.
+        guard let blob = folded[key], blob.range(of: q, options: .literal) != nil else { return nil }
+        return lines[key]?.first { $0.searchFolded.range(of: q, options: .literal) != nil }
+    }
+
+    /// A played song's lyrics were just saved: an indexed song gets them (no new songs are added here).
+    func update(_ key: String, _ text: String?) {
+        guard loaded, lines[key] != nil else { return }
+        set(key, text.map(Self.clean) ?? [])
+        Task { await save() }
+    }
+
+    /// A deleted or replaced song.
+    func forget(_ key: String) {
+        guard lines.removeValue(forKey: key) != nil else { return }
+        folded[key] = nil
+        Task { await save() }
+    }
+
+    // MARK: Indexing (Settings → Lyrics Search → Index)
+
+    /// One song at a time: saved lyrics, else lyrics inside the file, else LRCLIB (then saved for offline too).
+    /// Saved to disk every 10 songs and at the end, so Stop or leaving the app loses nothing.
+    func index(_ list: [Track]) {
+        guard !list.isEmpty, !running else { return }
+        running = true
+        paused = false
+        finished = false
+        done = 0
+        total = list.count
+        showSheet = true
+        work = Task {
+            await load()
+            for t in list {
+                if Task.isCancelled { break }
+                let key = t.url.lastPathComponent
+                var text: String?
+                var asked = false
+                let saved = await Task.detached(priority: .utility) { LyricsStore.saved(key) }.value
+                if let s = saved {
+                    text = s.synced ?? s.plain
+                } else if let e = await Player.embeddedLyrics(t.url) {
+                    text = e
+                } else {
+                    asked = true
+                    let duration = (try? await AVURLAsset(url: t.url).load(.duration).seconds) ?? 0
+                    if let s = await LyricsStore.fetch(title: t.title, artist: t.artist, duration: duration) {
+                        await LyricsStore.save(s, key)
+                        text = s.synced ?? s.plain
+                    } else {
+                        // Couldn't ask (offline): not indexed, so it's offered again next time.
+                        done += 1
+                        continue
+                    }
+                }
+                set(key, text.map(Self.clean) ?? [])
+                done += 1
+                if done % 10 == 0 { await save() }
+                // Gentle with LRCLIB (a free service): a short pause after each download.
+                if asked { try? await Task.sleep(for: .milliseconds(300)) }
+            }
+            await save()
+            running = false
+            finished = !Task.isCancelled && !paused
+        }
+    }
+
+    func stop() {
+        showSheet = false
+        work?.cancel()
+    }
+
+    func pause() {
+        paused = true
+        work?.cancel()
+    }
+
+    /// Compiled once (it used to be compiled again for every song indexed).
+    nonisolated(unsafe) private static let stamps = try? NSRegularExpression(pattern: "\\[[^\\]]*\\]|<[^>]*>")
+
+    private nonisolated static func clean(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline).compactMap { raw -> String? in
+            let line = String(raw)
+            // Most lines have no stamp to strip: skip the regex for those.
+            let bare = line.contains(where: { $0 == "[" || $0 == "<" })
+                ? stamps?.stringByReplacingMatches(in: line, range: NSRange(line.startIndex..., in: line), withTemplate: "") ?? line
+                : line
+            let t = bare.split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
+            return t.isEmpty ? nil : t
+        }
+    }
+}
+
+extension String {
+    /// Lowercased, accent- and width-free: searched with a plain `.literal` match, which is many times faster than
+    /// `localizedStandardContains` and matches the same way for typing in search.
+    var searchFolded: String {
+        folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+    }
+}
+
+/// The lyric match under a found song: a small quote icon, then the line.
+struct LyricMatchLabel: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.icon.font(.caption2).imageScale(.small)
+            configuration.title
+        }
     }
 }

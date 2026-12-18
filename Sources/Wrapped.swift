@@ -149,7 +149,7 @@ final class WrapCache {
 struct WrappedView: View {
     @Environment(Player.self) private var player
     @Environment(\.dismiss) private var dismiss
-    @State private var period = WrapPeriod.allTime
+    @State private var period: WrapPeriod
     @State private var page = 0
     /// When the current page started showing: the bar fills from this clock, so it can't lag behind fast taps.
     @State private var pageStart = Date.now
@@ -157,6 +157,11 @@ struct WrappedView: View {
     @State private var cache = WrapCache()
 
     private static let pageTime = 7.0
+
+    /// `initial`: the period it opens on (the monthly recap opens on last month).
+    init(initial: WrapPeriod = .allTime) {
+        _period = State(initialValue: initial)
+    }
 
     var body: some View {
         let data = cache.data(player.stats, tracks: player.tracks, period: period)

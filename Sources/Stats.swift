@@ -72,7 +72,9 @@ struct StatsView: View {
 
             HStack(spacing: 12) {
                 LibraryStat(icon: "play.fill", value: "\(s.plays)", label: s.plays == 1 ? "Play" : "Plays")
-                LibraryStat(icon: "music.note", value: "\(s.songs.count)", label: s.songs.count == 1 ? "Song" : "Songs")
+                // Only songs still in the library (deleted songs keep their minutes in the totals, but aren't counted here).
+                let played = s.songs.keys.reduce(0) { $0 + (byName[$1] != nil ? 1 : 0) }
+                LibraryStat(icon: "music.note", value: "\(played)", label: played == 1 ? "Song" : "Songs")
                 LibraryStat(icon: "music.mic", value: "\(s.artists.count)", label: s.artists.count == 1 ? "Artist" : "Artists")
             }
 
@@ -445,7 +447,7 @@ private struct Trophy: Identifiable {
         Trophy(hours: 1_000, title: "Ultimate Listener",
                note: "A thousand hours. You know every lyric by heart.",
                icon: "trophy.fill", colors: [.yellow, .orange]),
-        Trophy(hours: 2_000, title: "Aura Addict",
+        Trophy(hours: 2_000, title: "Pulse Addict",
                note: "Two thousand hours. Silence never stood a chance.",
                icon: "bolt.fill", colors: [.purple, .indigo]),
         Trophy(hours: 10_000, title: "Living Legend",
