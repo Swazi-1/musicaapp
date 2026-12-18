@@ -10,7 +10,6 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
 - **Private storage:** songs live in a folder inside the app (Library/Application Support/Music) that the Files app doesn't show
 - **Mini player:** a floating glass pill. Swipe left/right to skip, up to open the player
 - **Full player:**
-  - grows out of the mini player and shrinks back into it
   - swipe the cover left or right to skip
   - full screen, drag down to close
   - big cover that shrinks when paused

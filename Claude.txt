@@ -1,10 +1,7 @@
-Pulse 4.0.2 (build 46): back to Pulse
+Pulse 4.0.3 (build 47): player opens like before
 
-- The app is called Pulse again: Home Screen name, Settings, notifications, messages, the "Pulse Addict" trophy,
-  the lyrics request name and the README.
-- The original "p" icon is back (AppIcon.icon with p.svg), and the logo in Settings matches it again.
-- Everything else from 4.0.0 stays: the player growing out of the mini player, swipe the cover to skip.
-- Build fix: the shrinking top bar (toolbarMinimizeBehavior) is removed. Xcode 27.1's SDK has no such modifier,
-  so App.swift didn't compile.
+- Removed the zoom animation of the full player growing out of the mini player. It opens and closes the way it did
+  in 3.9 again (slides up; dragging down or closing slides it away).
+- Kept: swipe the big cover left/right to skip, the original "p" icon, the name Pulse.
 
-Version: 4.0.0 (44) → 4.0.2 (46).
+Version: 4.0.2 (46) → 4.0.3 (47).

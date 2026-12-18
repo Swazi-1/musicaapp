@@ -65,8 +65,6 @@ struct RootView: View {
     /// While the keyboard is up (searching) the mini player sits a bit higher, so it isn't squeezed against it.
     @State private var keyboard = false
     @State private var monthlyWrapped: WrapPeriod?
-    /// The full player grows out of the mini player, and shrinks back into it.
-    @Namespace private var playerZoom
 
     private func showMonthlyWrapped() {
         // Not on top of the full player: then it waits for the next time Pulse comes to the front.
@@ -98,7 +96,6 @@ struct RootView: View {
                                 }
                             })
                             .glassEffect(.regular.interactive(), in: .capsule)
-                            .matchedTransitionSource(id: "player", in: playerZoom)
                             .padding(.horizontal, 14)
                             .padding(.top, 8)
                             .padding(.bottom, keyboard ? 12 : 2)
@@ -110,10 +107,7 @@ struct RootView: View {
         .animation(.snappy, value: playing)
             .background(MenuTouchWatcherInstaller())
             // Full screen like Apple Music: the cover color runs up under the notch.
-            .fullScreenCover(isPresented: $showNow) {
-                NowPlayingView(isPresented: $showNow)
-                    .navigationTransition(.zoom(sourceID: "player", in: playerZoom))
-            }
+            .fullScreenCover(isPresented: $showNow) { NowPlayingView(isPresented: $showNow) }
             // Last month's Wrapped, once at the start of a new month (like Spotify).
             .fullScreenCover(item: $monthlyWrapped) { p in WrappedView(initial: p).environment(player) }
             .onAppear {
@@ -883,8 +877,6 @@ struct NowPlayingView: View {
             }
         }
         .presentationBackground(.clear)
-        // Its own drag closes it (with the rounded corners), so the zoom's built-in drag stays out of the way.
-        .interactiveDismissDisabled()
         .background(StatusBarOwner())
         .modifier(DeleteConfirm(active: true))
         .onAppear { drag = 0; closing = false }
@@ -946,10 +938,13 @@ struct NowPlayingView: View {
         }
     }
 
-    /// Shrinks back into the mini player (the zoom it opened with).
     private func close() {
         closing = true
-        isPresented = false
+        withAnimation(.easeOut(duration: 0.25)) { drag = 1100 } completion: {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { isPresented = false }
+        }
     }
 
     private func setPane(_ p: PlayerPane) {
