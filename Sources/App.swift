@@ -265,7 +265,6 @@ struct LibraryView: View {
             .task(id: query.isEmpty) { if !query.isEmpty { await LyricsIndex.shared.load() } }
 
             .navigationTitle("Songs")
-            .modifier(MinimizeBarOnScroll())
             // Small title in the bar, between ⚙ and the buttons: more room for search and songs.
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -319,17 +318,6 @@ struct LibraryView: View {
 }
 
 enum EmptyKind { case library, favorites, search }
-
-/// iOS 27: the top bar tucks away while you scroll down through the songs, and comes back on the way up.
-struct MinimizeBarOnScroll: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 27.0, *) {
-            content.toolbarMinimizeBehavior(.onScrollDown, for: .navigationBar)
-        } else {
-            content
-        }
-    }
-}
 
 /// The search field at the top of the song list. A list row (not the bar's search), so it scrolls with the songs;
 /// Cancel appears while typing, like Apple Music.
