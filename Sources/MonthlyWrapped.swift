@@ -2,9 +2,8 @@ import Foundation
 import UserNotifications
 
 /// Like Spotify's monthly recap: on the 1st, the first time Pulse opens it shows last month's Wrapped by itself
-/// (once, only if you listened that month). Opened first on a later day, it doesn't pop up: it's in Stats.
+/// (once, only if you listened that month). Opened first on a later day, it doesn't show.
 /// A notification on the 1st at 10:00 says it's ready.
-/// Opened from Stats, Wrapped works as always.
 @MainActor enum MonthlyWrapped {
     private static let seenKey = "monthlyWrappedSeen"
     private static let askedKey = "monthlyWrappedAsked"

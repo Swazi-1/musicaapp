@@ -23,7 +23,7 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
 - **Song Stats** in every song's ⋯ menu: plays, time, rank, first and last played, file details
 - **Listening Stats:** lifetime listening time, the last 7 days, top artists and songs, streaks, best day and achievements
 - **Monthly Wrapped:** like Spotify, on the 1st Pulse shows last month's Wrapped by itself (once, only if you listened), and a notification on the 1st at 10:00 says it's ready
-- **Wrapped:** a story-style recap for all time, a year or a month: minutes, top artist, top songs, habits and your listening type, with a shareable summary card
+- **Wrapped:** a story-style recap of the month, shown by itself on the 1st: minutes, top artist, top songs, habits and your listening type, with a shareable summary card
 - **Settings:** accent color, player color, Always Shuffle, Haptics, Crossfade, favorites and most played and storage breakdown
 - **Backup:** songs, lyrics, stats and favorites are in the iPhone's own iCloud backup automatically
 - **Instant launch:** the song list and small covers are saved, so the app opens with everything already there
