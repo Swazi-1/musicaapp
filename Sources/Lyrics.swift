@@ -165,9 +165,15 @@ enum LyricsStore {
         var checked = Date.now
         /// 2 = saved since line-timed lyrics are preferred (3.5.3). Older word-timed saves are asked once more.
         var v: Int? = 2
+        /// Picked by hand in Choose Lyrics: never swapped for LRCLIB's own pick again.
+        var pinned: Bool? = nil
     }
 
     private struct Record: Decodable {
+        let id: Int?
+        let trackName: String?
+        let artistName: String?
+        let albumName: String?
         let duration: Double?
         let instrumental: Bool?
         let plainLyrics: String?
@@ -206,7 +212,8 @@ enum LyricsStore {
     static func forget(_ key: String) { try? FileManager.default.removeItem(at: file(key)) }
 
     /// nil = couldn't ask (offline, cancelled): try again next time. A Saved with nothing in it = LRCLIB has none.
-    static func fetch(title: String, artist: String, duration: TimeInterval) async -> Saved? {
+    /// Title + artist, the title without "(feat. …)"/" - Remix" parts, then a free-text search.
+    private static func queries(title: String, artist: String) -> [[URLQueryItem]] {
         let clean = title
             .replacingOccurrences(of: "\\s*[\\(\\[][^\\)\\]]*[\\)\\]]", with: "", options: .regularExpression)
             .replacingOccurrences(of: "\\s+-\\s+.*$", with: "", options: .regularExpression)
@@ -219,8 +226,63 @@ enum LyricsStore {
             }
         }
         queries.append([URLQueryItem(name: "q", value: "\(clean.isEmpty ? title : clean) \(artist)".trimmingCharacters(in: .whitespaces))])
+        return queries
+    }
+
+    /// One version of a song's lyrics on LRCLIB, for Choose Lyrics.
+    struct Option: Identifiable, Sendable {
+        let id: String
+        let name: String
+        let byLine: String
+        let details: String
+        /// A line from the middle: versions often differ there (another verse, another language), not at the start.
+        let sample: String
+        let synced: String?
+        let plain: String?
+        let instrumental: Bool
+        let matches: Bool
+    }
+
+    /// Every version LRCLIB has for the song, same length first, timed ones before plain ones. nil = couldn't ask.
+    static func options(title: String, artist: String, duration: TimeInterval) async -> [Option]? {
+        var seen = Set<String>()
+        var out: [(Option, Double)] = []
         var asked = false
-        for q in queries {
+        for q in queries(title: title, artist: artist) {
+            if Task.isCancelled { return nil }
+            guard let found = await search(q) else { continue }
+            asked = true
+            for r in found {
+                let synced = r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 } ?? r.lyricsfile.flatMap(wordLRC)
+                let plain = r.plainLyrics.flatMap { $0.isEmpty ? nil : $0 }
+                let instrumental = r.instrumental ?? false
+                guard synced != nil || plain != nil || instrumental else { continue }
+                let id = r.id.map(String.init) ?? "\(r.trackName ?? "")|\(r.artistName ?? "")|\(r.duration ?? 0)"
+                guard seen.insert(id).inserted else { continue }
+                let off = duration > 0 ? r.duration.map { abs($0 - duration) } : nil
+                let matches = (off ?? 99) <= 5
+                var d: [String] = []
+                if let len = r.duration { d.append(Duration.seconds(len).formatted(.time(pattern: .minuteSecond))) }
+                d.append(instrumental ? "Instrumental" : synced != nil ? "Timed" : "Not timed")
+                if let off, !matches, let len = r.duration { d.append(len > duration ? "\(Int(off)) s longer" : "\(Int(off)) s shorter") }
+                let lines = (plain ?? synced ?? "").split(whereSeparator: \.isNewline)
+                    .map { $0.replacingOccurrences(of: "\\[[^\\]]*\\]|<[^>]*>", with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                let o = Option(id: id, name: r.trackName ?? title,
+                               byLine: [r.artistName, r.albumName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                               details: d.joined(separator: " · "), sample: lines.isEmpty ? "" : lines[lines.count / 2],
+                               synced: synced, plain: plain, instrumental: instrumental, matches: matches)
+                out.append((o, (off ?? 6) + (synced != nil ? 0 : 2)))
+            }
+        }
+        guard asked, !Task.isCancelled else { return nil }
+        return out.sorted { $0.1 < $1.1 }.prefix(20).map(\.0)
+    }
+
+    static func fetch(title: String, artist: String, duration: TimeInterval) async -> Saved? {
+        var asked = false
+        for q in queries(title: title, artist: artist) {
             if Task.isCancelled { return nil }
             guard let found = await search(q) else { continue }
             asked = true
@@ -369,6 +431,85 @@ enum LyricsStore {
 }
 
 // MARK: - Lyrics view
+
+/// The full player's ⋯ → Choose Lyrics: every version LRCLIB has, to swap wrong lyrics (another version, another
+/// verse, another language) for the right ones. The pick is kept for good.
+struct LyricsChooser: View {
+    let track: Track
+    @Environment(Player.self) private var player
+    @Environment(\.dismiss) private var dismiss
+    @State private var options: [LyricsStore.Option]?
+    @State private var failed = false
+    @State private var current: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let options {
+                    if options.isEmpty {
+                        ContentUnavailableView("No Lyrics Found", systemImage: "quote.bubble",
+                                               description: Text("LRCLIB has no lyrics for this song."))
+                    } else {
+                        List {
+                            Section {
+                                ForEach(options) { row($0) }
+                            } footer: {
+                                Text("Versions from LRCLIB, same length first. The line under each is from the middle of the song, where versions usually differ. Pulse keeps your pick.")
+                            }
+                        }
+                    }
+                } else if failed {
+                    ContentUnavailableView("Couldn't Load Lyrics", systemImage: "wifi.slash",
+                                           description: Text("Check your connection and try again."))
+                } else {
+                    ProgressView()
+                }
+            }
+            .navigationTitle("Choose Lyrics")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+            }
+        }
+        .task {
+            let saved = LyricsStore.saved(track.url.lastPathComponent)
+            current = saved?.synced ?? saved?.plain
+            let d = (try? await AVURLAsset(url: track.url).load(.duration).seconds) ?? 0
+            if let o = await LyricsStore.options(title: track.title, artist: track.artist, duration: d) {
+                options = o
+            } else {
+                failed = true
+            }
+        }
+    }
+
+    private func row(_ o: LyricsStore.Option) -> some View {
+        Button {
+            Haptic.success()
+            player.useLyrics(o, for: track)
+            dismiss()
+        } label: {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(o.name).font(.body.weight(.semibold)).lineLimit(1)
+                    if !o.byLine.isEmpty {
+                        Text(o.byLine).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Text(o.details).font(.caption).foregroundStyle(o.matches ? Color.secondary : Color.orange)
+                    if !o.sample.isEmpty {
+                        Text("“\(o.sample)”").font(.caption).italic().foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+                if current != nil, current == (o.synced ?? o.plain) {
+                    Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(.tint)
+                }
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+    }
+}
 
 /// Apple Music style: big bold lines, the one being sung bright, the rest dim and softly blurred, scrolling along by
 /// itself. Scroll to look around (the blur goes, it follows again a moment later), tap a line to jump there.

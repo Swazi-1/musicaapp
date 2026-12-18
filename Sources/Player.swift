@@ -1405,7 +1405,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             if let embedded, self.lyrics == nil { self.lyrics = Lyrics(plain: embedded, key: key, online: false) }
             var s = saved
             // Not asked yet, or LRCLIB had no timed lyrics yet (it keeps growing, and plain-only can later gain them): ask.
-            let ask = upgrade || (s.map { $0.synced == nil && !$0.instrumental && $0.checked.timeIntervalSinceNow < -7 * 86400 } ?? true)
+            let ask = saved?.pinned != true && (upgrade || (s.map { $0.synced == nil && !$0.instrumental && $0.checked.timeIntervalSinceNow < -7 * 86400 } ?? true))
             if ask, let fresh = await LyricsStore.fetch(title: t.title, artist: t.artist, duration: duration) {
                 // An upgrade that found nothing timed keeps the old timed lyrics (just marked as asked).
                 if upgrade, fresh.synced == nil, var old = saved {
@@ -1428,6 +1428,18 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             }
             self.lyricsLoading = false
         }
+    }
+
+    /// A lyrics version picked by hand (Choose Lyrics): saved as pinned, so LRCLIB's own pick never replaces it.
+    func useLyrics(_ o: LyricsStore.Option, for t: Track) {
+        let key = t.url.lastPathComponent
+        let s = LyricsStore.Saved(synced: o.synced, plain: o.plain, instrumental: o.instrumental, pinned: true)
+        Task { await LyricsStore.save(s, key) }
+        LyricsIndex.shared.update(key, s.synced ?? s.plain)
+        guard lyricsFor == key else { return }
+        lyricsTask?.cancel()
+        lyricsLoading = false
+        lyrics = o.synced.flatMap { Lyrics(synced: $0, key: key) } ?? o.plain.flatMap { Lyrics(plain: $0, key: key, online: true) }
     }
 
     func resume(_ on: Bool) {

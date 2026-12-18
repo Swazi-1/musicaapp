@@ -792,6 +792,8 @@ struct NowPlayingView: View {
     @AppStorage("coverColor") private var coverColor = true
     @AppStorage("livingBackground") private var living = true
     @State private var pane = PlayerPane.art
+    /// The song whose lyrics are being chosen (⋯ → Choose Lyrics).
+    @State private var choosingLyrics: Track?
     @State private var drag: CGFloat = 0
     @State private var closing = false
     /// The cover's sideways slide while you swipe it to skip.
@@ -877,6 +879,7 @@ struct NowPlayingView: View {
             }
         }
         .presentationBackground(.clear)
+        .sheet(item: $choosingLyrics) { LyricsChooser(track: $0) }
         .background(StatusBarOwner())
         .modifier(DeleteConfirm(active: true))
         .onAppear { drag = 0; closing = false }
@@ -1029,6 +1032,8 @@ struct NowPlayingView: View {
                 Menu {
                     Section {
                         ShareLink(item: t.url) { Label("Share Song", systemImage: "square.and.arrow.up") }
+                        // Wrong lyrics (another version, a verse in another language): pick the right ones.
+                        Button("Choose Lyrics", systemImage: "quote.bubble") { choosingLyrics = t }
                     }
                     Section { DeleteSongButton(track: t) }
                 } label: {

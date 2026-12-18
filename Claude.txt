@@ -1,7 +1,16 @@
-Pulse 4.0.3 (build 47): player opens like before
+Pulse 4.0.4 (build 48): Choose Lyrics
 
-- Removed the zoom animation of the full player growing out of the mini player. It opens and closes the way it did
-  in 3.9 again (slides up; dragging down or closing slides it away).
-- Kept: swipe the big cover left/right to skip, the original "p" icon, the name Pulse.
+Bug: "24's" by JBEE showed the right lyrics at the start, then a German verse. LRCLIB has three versions of the
+same length (2:46): two of them have a German verse from 0:53 to 1:58, the "(Paused)" one is English only. Pulse picked
+by length, so it couldn't tell them apart.
 
-Version: 4.0.2 (46) → 4.0.3 (47).
+Fix
+- Full player → ⋯ → Choose Lyrics: every version LRCLIB has for the song, same length first, timed before plain.
+  Each shows name, artist · album, length · Timed/Not timed (orange when the length doesn't match), and a line from
+  the middle of the song, where versions usually differ. Tap one to use it right away; the current one has a checkmark.
+- Your pick is saved as pinned: Pulse never swaps it for LRCLIB's own pick again. Lyrics search uses it too.
+
+Files: Lyrics.swift (LyricsStore.options, LyricsChooser, Saved.pinned), Player.swift (useLyrics, pinned skips
+re-asking), App.swift (menu item and sheet).
+
+Version: 4.0.3 (47) → 4.0.4 (48).
