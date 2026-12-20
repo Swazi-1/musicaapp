@@ -28,7 +28,7 @@ final class NowPlayingBridge: MediaSessionRepresentable {
             type: .audio,
             duration: player.duration > 0 ? MediaDuration.finite(player.duration) : nil,
             // `Artwork` alone is Pulse's cover cache; the framework's type is spelled out.
-            artwork: NowPlaying.Artwork(id: url.lastPathComponent) { _ in
+            artwork: NowPlaying.Artwork(id: "\(url.lastPathComponent)#\(player.artworkVersion)") { _ in
                 let img = await Artwork.load(url, px: 1000) ?? Artwork.placeholder
                 guard let cg = img.cgImage ?? Artwork.placeholder.cgImage else { throw CancellationError() }
                 return try ArtworkRepresentation(cgImage: cg)

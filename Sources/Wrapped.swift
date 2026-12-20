@@ -77,6 +77,14 @@ struct WrapData {
         seconds = p.seconds
         plays = p.plays
 
+        // Single pass over the library for each artist's most-listened song cover (instead of scanning tracks 5 times).
+        var artistCover: [String: (url: URL, seconds: Double)] = [:]
+        for t in tracks {
+            let a = t.artist.isEmpty ? "Unknown Artist" : t.artist
+            let sec = p.songs[t.url.lastPathComponent] ?? 0
+            if artistCover[a].map({ sec > $0.seconds }) ?? true { artistCover[a] = (t.url, sec) }
+        }
+
         var top: [Song] = p.songs.compactMap { k, v in
             byName[k].map { Song(track: $0, plays: p.songPlays[k] ?? 0, seconds: v) }
         }
@@ -85,10 +93,7 @@ struct WrapData {
         songCount = p.songs.count
         artistCount = p.artists.count
         artists = p.artists.sorted { $0.value > $1.value }.prefix(5).map { name, sec in
-            // Their most-listened song's cover stands in for the artist's picture.
-            let cover = tracks.filter { ($0.artist.isEmpty ? "Unknown Artist" : $0.artist) == name }
-                .max { (p.songs[$0.url.lastPathComponent] ?? 0) < (p.songs[$1.url.lastPathComponent] ?? 0) }?.url
-            return Artist(name: name, seconds: sec, cover: cover)
+            Artist(name: name, seconds: sec, cover: artistCover[name]?.url)
         }
 
         // Days are kept for all time, but a month or year only counts days since month tracking began: older days
@@ -102,14 +107,16 @@ struct WrapData {
         let days: [(Date, Double)] = s.days.compactMap { k, v in
             let c = k.split(separator: "-").compactMap { Int($0) }
             guard c.count == 3, dayFilter(c[0], c[1]), let d = StatsView.date(fromKey: k) else { return nil }
-            if let tracked, d < tracked { return nil }
-            return (d, v)
+            let start = cal.startOfDay(for: d)
+            if let tracked, start < tracked { return nil }
+            return (start, v)
         }
         daysWithMusic = days.count
         bestDay = days.max { $0.1 < $1.1 }.map { (date: $0.0, seconds: $0.1) }
         var run = 0, best = 0, prev: Date?
         for d in days.map(\.0).sorted() {
-            run = prev.flatMap { cal.dateComponents([.day], from: $0, to: d).day } == 1 ? run + 1 : 1
+            let next = prev.flatMap { cal.date(byAdding: .day, value: 1, to: $0).map { cal.startOfDay(for: $0) } }
+            run = next == d ? run + 1 : 1
             best = max(best, run)
             prev = d
         }
@@ -497,12 +504,13 @@ private struct TrailingIconLabel: LabelStyle {
 
 /// A slow mesh of the page's three colors, the same kind of drift as the player's Living Background.
 private struct WrapBackground: View {
+    @Environment(\.scenePhase) private var phase
     let colors: [Color]
 
     var body: some View {
         let (a, b, c) = (colors[0], colors[1], colors[2])
         // A slow drift: 20 fps looks the same as 30 and costs a third less.
-        TimelineView(.animation(minimumInterval: 1.0 / 20)) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 20, paused: phase != .active)) { ctx in
             MeshGradient(width: 3, height: 3, points: Self.points(ctx.date.timeIntervalSinceReferenceDate),
                          colors: [a, b, a, b, c, b, a, b, c], smoothsColors: true)
         }

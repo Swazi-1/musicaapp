@@ -115,7 +115,12 @@ private struct IndexSheet: View {
             } else if p == .active, index.paused {
                 Task {
                     while index.running { try? await Task.sleep(for: .milliseconds(100)) }
-                    index.index(index.missing(player.tracks))
+                    let left = index.missing(player.tracks)
+                    if left.isEmpty {
+                        index.completeFromPause()
+                    } else {
+                        index.index(left)
+                    }
                 }
             }
         }

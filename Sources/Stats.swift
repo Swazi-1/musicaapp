@@ -4,11 +4,88 @@ import SwiftUI
 
 private struct TopSong { let track: Track; let seconds: Double; let plays: Int }
 
+/// Cached derived view of `ListenStats` so opening sheets/dialogs or toggling favorites doesn't re-sort or recompute streaks.
+private final class StatsCache {
+    struct Summary {
+        let artists: [(key: String, value: Double)]
+        let artistSongs: [String: Int]
+        let artistCover: [String: URL]
+        let songs: [TopSong]
+        let playedCount: Int
+        let week: [Double]
+        let average: Double
+        let change: Double?
+        let streak: Int
+        let longest: Int
+        let bestDay: (key: String, value: Double)?
+    }
+
+    private var key: (Double, Int, Int, Date)?
+    private var lastTracks: [Track] = []
+    private var last: Summary?
+
+    func summary(for s: ListenStats, tracks: [Track]) -> Summary {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: .now)
+        if let k = key, let last, k.0 == s.seconds, k.1 == s.plays, k.2 == s.songs.count, k.3 == today, tracks == lastTracks { return last }
+
+        var byName: [String: Track] = [:]
+        var artistSongs: [String: Int] = [:]
+        var artistCoverSec: [String: (url: URL, seconds: Double)] = [:]
+        for t in tracks {
+            byName[t.url.lastPathComponent] = t
+            let a = t.artist.isEmpty ? "Unknown Artist" : t.artist
+            artistSongs[a, default: 0] += 1
+            let sec = s.songs[t.url.lastPathComponent] ?? 0
+            if artistCoverSec[a].map({ sec > $0.seconds }) ?? true { artistCoverSec[a] = (t.url, sec) }
+        }
+        let artists = Array(s.artists.sorted { $0.value > $1.value }.prefix(5))
+        var all: [TopSong] = []
+        var playedCount = 0
+        for (k, v) in s.songs {
+            if let t = byName[k] {
+                playedCount += 1
+                all.append(TopSong(track: t, seconds: v, plays: s.songPlays[k] ?? 0))
+            }
+        }
+        // Rank by plays like Apple Music Replay, so a short song played a lot isn't beaten by one long song.
+        all.sort { $0.plays != $1.plays ? $0.plays > $1.plays : $0.seconds > $1.seconds }
+
+        func day(_ ago: Int) -> Double { s.days[ListenStats.dayKey(cal.date(byAdding: .day, value: -ago, to: .now) ?? .now)] ?? 0 }
+        let week: [Double] = (0..<7).map { day(6 - $0) }
+        let weekTotal = week.reduce(0, +)
+        let lastWeek = (7..<14).reduce(0) { $0 + day($1) }
+        let tracked = (cal.dateComponents([.day], from: cal.startOfDay(for: s.since), to: today).day ?? 6) + 1
+        let avgDays = Double(min(7, max(1, tracked)))
+        let streak = StatsView.streak(s)
+        let longest = max(streak, StatsView.longestStreak(s))
+        let best = s.days.max { $0.value < $1.value }.map { (key: $0.key, value: $0.value) }
+        let result = Summary(
+            artists: artists,
+            artistSongs: artistSongs,
+            artistCover: artistCoverSec.mapValues(\.url),
+            songs: Array(all.prefix(5)),
+            playedCount: playedCount,
+            week: week,
+            average: weekTotal / avgDays,
+            change: tracked >= 14 && lastWeek >= 60 ? (weekTotal - lastWeek) / lastWeek : nil,
+            streak: streak,
+            longest: longest,
+            bestDay: best
+        )
+        key = (s.seconds, s.plays, s.songs.count, today)
+        lastTracks = tracks
+        last = result
+        return result
+    }
+}
+
 /// Settings → Your Listening. Same look as Settings: a big gradient card on top, then tiles and rounded cards.
 struct StatsView: View {
     @Environment(Player.self) private var player
     @State private var confirmReset = false
     @State private var songInfo: Track?
+    @State private var cache = StatsCache()
 
     var body: some View {
         let s = player.stats
@@ -28,56 +105,24 @@ struct StatsView: View {
     }
 
     private func content(_ s: ListenStats) -> some View {
-        var byName: [String: Track] = [:]
-        // One pass over the library: each artist's song count and best-loved song (for their picture).
-        var artistSongs: [String: Int] = [:]
-        var artistCover: [String: (url: URL, seconds: Double)] = [:]
-        for t in player.tracks {
-            byName[t.url.lastPathComponent] = t
-            let a = t.artist.isEmpty ? "Unknown Artist" : t.artist
-            artistSongs[a, default: 0] += 1
-            let sec = s.songs[t.url.lastPathComponent] ?? 0
-            if artistCover[a].map({ sec > $0.seconds }) ?? true { artistCover[a] = (t.url, sec) }
-        }
-        let artists: [(key: String, value: Double)] = Array(s.artists.sorted { $0.value > $1.value }.prefix(5))
-        var all: [TopSong] = []
-        for (k, v) in s.songs {
-            if let t = byName[k] { all.append(TopSong(track: t, seconds: v, plays: s.songPlays[k] ?? 0)) }
-        }
-        // Rank by plays like Apple Music Replay, so a short song played a lot isn't beaten by one long song.
-        all.sort { (a: TopSong, b: TopSong) -> Bool in a.plays != b.plays ? a.plays > b.plays : a.seconds > b.seconds }
-        let songs: [TopSong] = Array(all.prefix(5))
-
-        let cal = Calendar.current
-        func day(_ ago: Int) -> Double { s.days[ListenStats.dayKey(cal.date(byAdding: .day, value: -ago, to: .now) ?? .now)] ?? 0 }
-        let week: [Double] = (0..<7).map { day(6 - $0) }
-        let weekTotal = week.reduce(0, +)
-        let lastWeek = (7..<14).reduce(0) { $0 + day($1) }
-        // Average over the days actually tracked this week (stats younger than 7 days, or just reset).
-        let tracked = (cal.dateComponents([.day], from: cal.startOfDay(for: s.since), to: cal.startOfDay(for: .now)).day ?? 6) + 1
-        let avgDays = Double(min(7, max(1, tracked)))
-        let streak = Self.streak(s)
-        let longest = max(streak, Self.longestStreak(s))
-        let best = s.days.max { $0.value < $1.value }
-        func cover(_ artist: String) -> URL? { artistCover[artist]?.url }
+        let m = cache.summary(for: s, tracks: player.tracks)
+        func cover(_ artist: String) -> URL? { m.artistCover[artist] }
 
         return VStack(alignment: .leading, spacing: 28) {
-            StatsHero(seconds: s.seconds, since: s.since, week: week, average: weekTotal / avgDays,
-                      change: tracked >= 14 && lastWeek >= 60 ? (weekTotal - lastWeek) / lastWeek : nil)
+            StatsHero(seconds: s.seconds, since: s.since, week: m.week, average: m.average, change: m.change)
 
             HStack(spacing: 12) {
                 LibraryStat(icon: "play.fill", value: "\(s.plays)", label: s.plays == 1 ? "Play" : "Plays")
                 // Only songs still in the library (deleted songs keep their minutes in the totals, but aren't counted here).
-                let played = s.songs.keys.reduce(0) { $0 + (byName[$1] != nil ? 1 : 0) }
-                LibraryStat(icon: "music.note", value: "\(played)", label: played == 1 ? "Song" : "Songs")
+                LibraryStat(icon: "music.note", value: "\(m.playedCount)", label: m.playedCount == 1 ? "Song" : "Songs")
                 LibraryStat(icon: "music.mic", value: "\(s.artists.count)", label: s.artists.count == 1 ? "Artist" : "Artists")
             }
 
-            if let top = artists.first {
+            if let top = m.artists.first {
                 SettingsGroup("Top Artist") {
                     SettingsCard {
                         TopArtistBall(artist: top.key, seconds: top.value, cover: cover(top.key),
-                                      songs: artistSongs[top.key] ?? 0)
+                                      songs: m.artistSongs[top.key] ?? 0)
                     }
                 }
             }
@@ -85,8 +130,8 @@ struct StatsView: View {
             SettingsGroup("Highlights") {
                 SettingsCard {
                     StatRow(icon: "flame.fill", colors: [.orange, .red], title: "Day Streak",
-                            subtitle: "Best: \(Self.days(longest))", value: Self.days(streak))
-                    if let best {
+                            subtitle: "Best: \(Self.days(m.longest))", value: Self.days(m.streak))
+                    if let best = m.bestDay {
                         CardDivider()
                         StatRow(icon: "trophy.fill", colors: [.yellow, .orange], title: "Best Day",
                                 subtitle: Self.date(fromKey: best.key)?.formatted(date: .abbreviated, time: .omitted) ?? "",
@@ -101,7 +146,7 @@ struct StatsView: View {
                 }
             }
 
-            if let top = artists.first {
+            if let top = m.artists.first {
                 SettingsGroup("Top Artists") {
                     SettingsCard {
                         // #1 gets the big spot.
@@ -116,8 +161,8 @@ struct StatsView: View {
                         }
                         .padding(.vertical, 14)
                         .accessibilityElement(children: .combine)
-                        ForEach(1..<artists.count, id: \.self) { i in
-                            let a = artists[i]
+                        ForEach(1..<m.artists.count, id: \.self) { i in
+                            let a = m.artists[i]
                             Divider().padding(.leading, 82)
                             HStack(spacing: 12) {
                                 RankNumber(i + 1)
@@ -133,11 +178,11 @@ struct StatsView: View {
                 }
             }
 
-            if !songs.isEmpty {
+            if !m.songs.isEmpty {
                 SettingsGroup("Top Songs", footer: "Ranked by plays. A play counts after 30 seconds, or near the end of a shorter song.") {
                     SettingsCard {
-                        ForEach(songs.indices, id: \.self) { i in
-                            let e = songs[i]
+                        ForEach(m.songs.indices, id: \.self) { i in
+                            let e = m.songs[i]
                             if i > 0 { Divider().padding(.leading, 86) }
                             Button { songInfo = e.track } label: {
                                 HStack(spacing: 12) {
@@ -168,7 +213,9 @@ struct StatsView: View {
             }
 
             SettingsGroup("Achievements", footer: Self.trophyFooter(s)) {
-                TrophiesCard(stats: s)
+                SettingsCard {
+                    TrophiesCard(stats: s)
+                }
             }
 
             Button { confirmReset = true } label: {
@@ -308,7 +355,7 @@ private struct StatsHero: View {
             HStack(alignment: .bottom) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Daily Average").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.75))
-                    Text(StatsView.time(average)).font(.headline).foregroundStyle(.white)
+                    Text(average < 1 ? "0 min" : StatsView.time(average)).font(.headline).foregroundStyle(.white)
                 }
                 Spacer(minLength: 8)
                 if let change {
@@ -587,10 +634,9 @@ private struct TopArtistBall: View {
         VStack(spacing: 14) {
             ZStack {
                 Circle()
-                    .fill(LinearGradient(colors: [.iconTop.opacity(0.5), .iconBottom.opacity(0.5)],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 186, height: 186)
-                    .blur(radius: 30)
+                    .fill(RadialGradient(colors: [.iconTop.opacity(0.45), .iconBottom.opacity(0.22), .clear],
+                                         center: .center, startRadius: 55, endRadius: 112))
+                    .frame(width: 224, height: 224)
                 Circle()
                     .fill(LinearGradient(colors: [.iconTop, .iconBottom],
                                          startPoint: .topLeading, endPoint: .bottomTrailing))

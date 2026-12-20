@@ -46,8 +46,8 @@ struct Lyrics: Sendable {
             }
             lines.append(LyricLine(id: lines.count, time: p.time, text: p.text, words: p.words, wordsEnd: p.end))
         }
-        // "w": a karaoke version replacing line-timed lyrics resets the view like a new song.
-        self.key = key + (online ? "|s" : "|e") + (lines.contains { $0.words != nil } ? "w" : "")
+        // Unique per instance so picking a different version in Choose Lyrics always resets LyricsView's tracker.
+        self.key = key + (online ? "|s|" : "|e|") + UUID().uuidString
         self.lines = lines
         text = nil
         self.online = online
@@ -57,7 +57,7 @@ struct Lyrics: Sendable {
         let t = plain.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return nil }
-        self.key = key + "|p"
+        self.key = key + "|p|" + UUID().uuidString
         lines = []
         text = t
         self.online = online
@@ -211,13 +211,20 @@ enum LyricsStore {
 
     static func forget(_ key: String) { try? FileManager.default.removeItem(at: file(key)) }
 
+    nonisolated(unsafe) private static let parenRegex = try? NSRegularExpression(pattern: "\\s*[\\(\\[][^\\)\\]]*[\\)\\]]")
+    nonisolated(unsafe) private static let dashRegex = try? NSRegularExpression(pattern: "\\s+-\\s+.*$")
+
     /// nil = couldn't ask (offline, cancelled): try again next time. A Saved with nothing in it = LRCLIB has none.
     /// Title + artist, the title without "(feat. …)"/" - Remix" parts, then a free-text search.
     private static func queries(title: String, artist: String) -> [[URLQueryItem]] {
-        let clean = title
-            .replacingOccurrences(of: "\\s*[\\(\\[][^\\)\\]]*[\\)\\]]", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "\\s+-\\s+.*$", with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespaces)
+        var clean = title
+        if let r = parenRegex {
+            clean = r.stringByReplacingMatches(in: clean, range: NSRange(clean.startIndex..., in: clean), withTemplate: "")
+        }
+        if let r = dashRegex {
+            clean = r.stringByReplacingMatches(in: clean, range: NSRange(clean.startIndex..., in: clean), withTemplate: "")
+        }
+        clean = clean.trimmingCharacters(in: .whitespaces)
         var queries: [[URLQueryItem]] = []
         if !artist.isEmpty {
             queries.append([URLQueryItem(name: "track_name", value: title), URLQueryItem(name: "artist_name", value: artist)])
@@ -266,8 +273,13 @@ enum LyricsStore {
                 d.append(instrumental ? "Instrumental" : synced != nil ? "Timed" : "Not timed")
                 if let off, !matches, let len = r.duration { d.append(len > duration ? "\(Int(off)) s longer" : "\(Int(off)) s shorter") }
                 let lines = (plain ?? synced ?? "").split(whereSeparator: \.isNewline)
-                    .map { $0.replacingOccurrences(of: "\\[[^\\]]*\\]|<[^>]*>", with: "", options: .regularExpression)
-                        .trimmingCharacters(in: .whitespaces) }
+                    .map { raw -> String in
+                        let s = String(raw)
+                        let bare = s.contains(where: { $0 == "[" || $0 == "<" })
+                            ? LyricsIndex.stamps?.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "") ?? s
+                            : s
+                        return bare.trimmingCharacters(in: .whitespaces)
+                    }
                     .filter { !$0.isEmpty }
                 let o = Option(id: id, name: r.trackName ?? title,
                                byLine: [r.artistName, r.albumName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
@@ -282,22 +294,24 @@ enum LyricsStore {
 
     static func fetch(title: String, artist: String, duration: TimeInterval) async -> Saved? {
         var asked = false
+        var fallback: Saved?
         for q in queries(title: title, artist: artist) {
             if Task.isCancelled { return nil }
             guard let found = await search(q) else { continue }
             asked = true
             if let (r, exact) = best(found, duration) {
-                // Word timing when there is some (turned into LRC with word stamps), else the usual line timing.
-                // Only for a version of the same length: another version's timing runs out of sync, and saved timed
-                // lyrics are never asked for again. Without a close match only the plain text is kept (asked again later).
                 // Line-by-line lyrics first (Pulse lights whole lines); the word-timed version only if that's all there is.
                 let synced = exact ? r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 } : nil
                 let words = exact && synced == nil ? r.lyricsfile.flatMap(wordLRC) : nil
-                return Saved(synced: synced ?? words,
-                             plain: r.plainLyrics.flatMap { $0.isEmpty ? nil : $0 },
-                             instrumental: r.instrumental ?? false)
+                let candidate = Saved(synced: synced ?? words,
+                                      plain: r.plainLyrics.flatMap { $0.isEmpty ? nil : $0 },
+                                      instrumental: r.instrumental ?? false)
+                if exact { return candidate }
+                // Keep a non-exact plain match as fallback, but still try cleaner queries for an exact timed match.
+                if fallback == nil { fallback = candidate }
             }
         }
+        if let fallback, !Task.isCancelled { return fallback }
         return asked && !Task.isCancelled ? Saved() : nil
     }
 
@@ -418,13 +432,13 @@ enum LyricsStore {
         let pool = exact ? near : found
         // No close length: only plain text (or instrumental) is worth taking, timing from another version isn't.
         let usable = pool.filter {
-            (exact && $0.syncedLyrics?.isEmpty == false) || $0.plainLyrics?.isEmpty == false || $0.instrumental == true
+            (exact && ($0.syncedLyrics?.isEmpty == false || $0.lyricsfile?.isEmpty == false))
+                || $0.plainLyrics?.isEmpty == false || $0.instrumental == true
         }
         // Timed lyrics are worth a little length inaccuracy; a much closer plain-only match can still win.
-        // Word-synced versions win over line-synced ones of about the same length.
         func score(_ r: Record) -> Double {
-            // Only a near-exact length earns the bonus: a version seconds longer (another intro) drifts out of time.
-            off(r) + (r.syncedLyrics?.isEmpty == false ? 0 : 2) - (r.hasWordSync == true && off(r) <= 1.5 ? 1 : 0)
+            let hasSynced = r.syncedLyrics?.isEmpty == false || r.lyricsfile?.isEmpty == false
+            return off(r) + (hasSynced ? 0 : 2)
         }
         return usable.min { score($0) < score($1) }.map { ($0, exact) }
     }
@@ -758,35 +772,59 @@ final class LyricsIndex {
     private(set) var bytes: Int64 = 0
     var showSheet = false
     @ObservationIgnored private var work: Task<Void, Never>?
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var saveTask: Task<Int64, Never>?
+    /// Changes that arrived before the index was loaded from disk, applied as soon as `load()` finishes.
+    @ObservationIgnored private var pendingForgets = Set<String>()
+    @ObservationIgnored private var pendingUpdates: [String: String?] = [:]
 
-    private static let file: URL = {
-        var u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("LyricsSearch.json", isDirectory: false)
-        var v = URLResourceValues()
-        v.isExcludedFromBackup = true
-        try? u.setResourceValues(v)
-        return u
-    }()
+    static let file: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("LyricsSearch.json", isDirectory: false)
 
-    /// Reads the saved index once (a small file, off the main thread).
+    /// Reads the saved index once (a small file, off the main thread). Concurrent callers await the full merge.
     func load() async {
-        guard !loaded else { return }
-        loaded = true
-        let u = Self.file
-        // Folded for search in the same background pass, so the first keystroke doesn't do it on the main thread.
-        let (saved, fold, size) = await Task.detached(priority: .utility) { () -> ([String: [String]], [String: String], Int64) in
-            let d = try? Data(contentsOf: u)
-            let s = (d.flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) }) ?? [:]
-            return (s, s.mapValues(Self.fold), Int64(d?.count ?? 0))
-        }.value
-        // Songs indexed meanwhile (a played song's update) keep their newer lines.
-        var merged = lines
-        for (k, v) in saved where merged[k] == nil {
-            merged[k] = v
-            folded[k] = fold[k]
+        if loaded { return }
+        if let t = loadTask {
+            await t.value
+            return
         }
-        lines = merged
-        bytes = size
+        let u = Self.file
+        let t = Task { @MainActor in
+            // Folded for search in the same background pass, so the first keystroke doesn't do it on the main thread.
+            let (saved, fold, size) = await Task.detached(priority: .utility) { () -> ([String: [String]], [String: String], Int64) in
+                let d = try? Data(contentsOf: u)
+                let s = (d.flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) }) ?? [:]
+                return (s, s.mapValues(Self.fold), Int64(d?.count ?? 0))
+            }.value
+            self.loaded = true
+            self.loadTask = nil
+            // Songs indexed meanwhile keep their newer lines; deletes/updates that arrived before load are applied now.
+            var merged = self.lines
+            var dirty = false
+            for (k, v) in saved {
+                if self.pendingForgets.contains(k) {
+                    dirty = true
+                    continue
+                }
+                if merged[k] == nil {
+                    merged[k] = v
+                    self.folded[k] = fold[k]
+                }
+            }
+            for (k, text) in self.pendingUpdates where merged[k] != nil {
+                let cleaned = text.map(Self.clean) ?? []
+                merged[k] = cleaned
+                self.folded[k] = Self.fold(cleaned)
+                dirty = true
+            }
+            self.pendingForgets.removeAll()
+            self.pendingUpdates.removeAll()
+            self.lines = merged
+            self.bytes = size
+            if dirty { await self.save() }
+        }
+        loadTask = t
+        await t.value
     }
 
     private nonisolated static func fold(_ l: [String]) -> String { l.joined(separator: "\n").searchFolded }
@@ -796,13 +834,21 @@ final class LyricsIndex {
         folded[key] = Self.fold(l)
     }
 
+    /// Serialized off-main-thread writes so rapid updates can't land out of order; re-applies backup exclusion after atomic replace.
     private func save() async {
-        let snapshot = lines, u = Self.file
-        bytes = await Task.detached(priority: .utility) { () -> Int64 in
+        let snapshot = lines, u = Self.file, previous = saveTask
+        let t = Task.detached(priority: .utility) { () -> Int64 in
+            _ = await previous?.value
             guard let d = try? JSONEncoder().encode(snapshot) else { return 0 }
             try? d.write(to: u, options: .atomic)
+            var url = u
+            var v = URLResourceValues()
+            v.isExcludedFromBackup = true
+            try? url.setResourceValues(v)
             return Int64(d.count)
-        }.value
+        }
+        saveTask = t
+        bytes = await t.value
     }
 
     func indexedCount(_ tracks: [Track]) -> Int { tracks.reduce(0) { $0 + (lines[$1.url.lastPathComponent] != nil ? 1 : 0) } }
@@ -810,20 +856,36 @@ final class LyricsIndex {
 
     /// The first line of that song's lyrics containing `q`, which must already be `searchFolded` (case and accents ignored).
     func line(_ key: String, folded q: String) -> String? {
-        // Most songs don't match: one plain search over the whole song rules them out.
-        guard let blob = folded[key], blob.range(of: q, options: .literal) != nil else { return nil }
-        return lines[key]?.first { $0.searchFolded.range(of: q, options: .literal) != nil }
+        // One plain search over the pre-folded blob, then count newlines before the match to index directly into `lines`.
+        guard let blob = folded[key], let range = blob.range(of: q, options: .literal),
+              let arr = lines[key] else { return nil }
+        let idx = blob[..<range.lowerBound].reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
+        return arr.indices.contains(idx) ? arr[idx] : arr.first { $0.searchFolded.range(of: q, options: .literal) != nil }
     }
 
     /// A played song's lyrics were just saved: an indexed song gets them (no new songs are added here).
     func update(_ key: String, _ text: String?) {
-        guard loaded, lines[key] != nil else { return }
+        if !loaded {
+            guard FileManager.default.fileExists(atPath: Self.file.path) else { return }
+            pendingForgets.remove(key)
+            pendingUpdates[key] = text
+            Task { await load() }
+            return
+        }
+        guard lines[key] != nil else { return }
         set(key, text.map(Self.clean) ?? [])
         Task { await save() }
     }
 
     /// A deleted or replaced song.
     func forget(_ key: String) {
+        if !loaded {
+            guard FileManager.default.fileExists(atPath: Self.file.path) else { return }
+            pendingUpdates.removeValue(forKey: key)
+            pendingForgets.insert(key)
+            Task { await load() }
+            return
+        }
         guard lines.removeValue(forKey: key) != nil else { return }
         folded[key] = nil
         Task { await save() }
@@ -832,7 +894,7 @@ final class LyricsIndex {
     // MARK: Indexing (Settings → Lyrics Search → Index)
 
     /// One song at a time: saved lyrics, else lyrics inside the file, else LRCLIB (then saved for offline too).
-    /// Saved to disk every 10 songs and at the end, so Stop or leaving the app loses nothing.
+    /// Saved to disk every 50 songs and at the end, so Stop or leaving the app loses nothing.
     func index(_ list: [Track]) {
         guard !list.isEmpty, !running else { return }
         running = true
@@ -849,10 +911,13 @@ final class LyricsIndex {
                 var text: String?
                 var asked = false
                 let saved = await Task.detached(priority: .utility) { LyricsStore.saved(key) }.value
-                if let s = saved {
-                    text = s.synced ?? s.plain
+                if let s = saved, let found = s.synced ?? s.plain {
+                    text = found
                 } else if let e = await Player.embeddedLyrics(t.url) {
                     text = e
+                } else if saved != nil {
+                    // Already checked LRCLIB earlier with no match (or instrumental), and no embedded lyrics.
+                    text = nil
                 } else {
                     asked = true
                     let duration = (try? await AVURLAsset(url: t.url).load(.duration).seconds) ?? 0
@@ -867,7 +932,7 @@ final class LyricsIndex {
                 }
                 set(key, text.map(Self.clean) ?? [])
                 done += 1
-                if done % 10 == 0 { await save() }
+                if done % 50 == 0 { await save() }
                 // Gentle with LRCLIB (a free service): a short pause after each download.
                 if asked { try? await Task.sleep(for: .milliseconds(300)) }
             }
@@ -878,6 +943,7 @@ final class LyricsIndex {
     }
 
     func stop() {
+        paused = false
         showSheet = false
         work?.cancel()
     }
@@ -887,8 +953,14 @@ final class LyricsIndex {
         work?.cancel()
     }
 
-    /// Compiled once (it used to be compiled again for every song indexed).
-    nonisolated(unsafe) private static let stamps = try? NSRegularExpression(pattern: "\\[[^\\]]*\\]|<[^>]*>")
+    /// Called when returning from background if the final song finished right as pause ran.
+    func completeFromPause() {
+        paused = false
+        finished = true
+    }
+
+    /// Compiled once and shared with `LyricsStore.options`.
+    nonisolated(unsafe) static let stamps = try? NSRegularExpression(pattern: "\\[[^\\]]*\\]|<[^>]*>")
 
     private nonisolated static func clean(_ text: String) -> [String] {
         text.split(whereSeparator: \.isNewline).compactMap { raw -> String? in

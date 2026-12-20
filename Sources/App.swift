@@ -133,9 +133,14 @@ struct RootView: View {
             }
             // Read here (not in the App), so picking another accent recolors everything at once.
             .tint(Color.pulse)
+            .onChange(of: showNow) { _, open in
+                // If Wrapped was held back while the full player was open on the 1st, show it once the player closes.
+                if !open { showMonthlyWrapped() }
+            }
             .onChange(of: phase) { _, p in
                 // Pick up songs that arrived while away (an "Open with" that was still copying).
                 if p == .active {
+                    player.ensureNowPlayingClaimed()
                     // Songs that arrived while away get their lyrics too.
                     Task { await player.reload() }
                     showMonthlyWrapped()
@@ -147,13 +152,22 @@ struct RootView: View {
 
 /// One place for all haptics, so the Settings switch turns every one of them off.
 @MainActor enum Haptic {
+    private static let light = UIImpactFeedbackGenerator(style: .light)
+    private static let medium = UIImpactFeedbackGenerator(style: .medium)
+    private static let selection = UISelectionFeedbackGenerator()
+    private static let notification = UINotificationFeedbackGenerator()
     private static var on: Bool { UserDefaults.standard.object(forKey: "haptics") as? Bool ?? true }
     static func tap(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
-        if on { UIImpactFeedbackGenerator(style: style).impactOccurred() }
+        guard on else { return }
+        switch style {
+        case .light: light.impactOccurred()
+        case .medium: medium.impactOccurred()
+        default: UIImpactFeedbackGenerator(style: style).impactOccurred()
+        }
     }
-    static func select() { if on { UISelectionFeedbackGenerator().selectionChanged() } }
-    static func success() { if on { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
-    static func warning() { if on { UINotificationFeedbackGenerator().notificationOccurred(.warning) } }
+    static func select() { if on { selection.selectionChanged() } }
+    static func success() { if on { notification.notificationOccurred(.success) } }
+    static func warning() { if on { notification.notificationOccurred(.warning) } }
 }
 
 /// iOS lets a tap that closes a menu "fall through" to whatever is under it.
@@ -161,12 +175,14 @@ struct RootView: View {
 /// a menu was on screen right then. If so, that touch is the one closing the menu and rows ignore it.
 @MainActor enum MenuGuard {
     fileprivate static var touchClosesMenu = false
+    fileprivate static var touchTime: ContinuousClock.Instant?
 
     /// True if the current tap is the one that closed a menu (so it should do nothing).
     static func swallowTap() -> Bool {
-        // One tap only: a VoiceOver or keyboard press afterwards (no new touch) must still work.
-        defer { touchClosesMenu = false }
-        return touchClosesMenu
+        // Expire after 400 ms so tapping a menu item (which never calls swallowTap) can't swallow a later VoiceOver/keyboard press.
+        defer { touchClosesMenu = false; touchTime = nil }
+        guard touchClosesMenu, let t = touchTime else { return false }
+        return ContinuousClock.now - t < .milliseconds(400)
     }
 
     /// Menus (⋯, long press, toolbar) show inside a "ContextMenu" container view near the top of the window.
@@ -200,7 +216,11 @@ private final class MenuTouchWatcher: UIGestureRecognizer, UIGestureRecognizerDe
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        if let w = view as? UIWindow { MenuGuard.touchClosesMenu = MenuGuard.menuOnScreen(in: w) }
+        if let w = view as? UIWindow {
+            let open = MenuGuard.menuOnScreen(in: w)
+            MenuGuard.touchClosesMenu = open
+            MenuGuard.touchTime = open ? .now : nil
+        }
         state = .failed
     }
 
@@ -228,6 +248,7 @@ private struct MenuTouchWatcherInstaller: UIViewRepresentable {
 
 struct LibraryView: View {
     @Environment(Player.self) private var player
+    @Environment(\.fullPlayerOpen) private var fullPlayerOpen
     @AppStorage("sort") private var sort = SortMode.title
     @AppStorage("favoritesOnly") private var favoritesOnly = false
     @State private var importing = false
@@ -255,6 +276,8 @@ struct LibraryView: View {
     var body: some View {
         let found = songs
         SongList(tracks: found.list, empty: emptyKind, query: player.tracks.isEmpty ? nil : $query, lyricLines: found.lines)
+            // Pause the list's live spectrum bars whenever a sheet or the full player covers the list.
+            .environment(\.fullPlayerOpen, fullPlayerOpen || showSettings || player.infoTrack != nil)
             // The saved index is read once, the first time you search (one small file): nothing runs at launch.
             .task(id: query.isEmpty) { if !query.isEmpty { await LyricsIndex.shared.load() } }
 
@@ -316,8 +339,8 @@ enum EmptyKind { case library, favorites, search }
 /// The search field at the top of the song list. A list row (not the bar's search), so it scrolls with the songs;
 /// Cancel appears while typing, like Apple Music.
 struct LibrarySearchField: View {
-    @Environment(Player.self) private var player
     @Binding var text: String
+    var dismissTrigger = 0
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -353,8 +376,8 @@ struct LibrarySearchField: View {
             }
         }
         .animation(.snappy, value: focused)
-        // Picking a result (or Play / Shuffle) puts the keyboard away, like Apple Music; the results stay.
-        .onChange(of: player.current) { focused = false }
+        // Picking a result (or Play / Shuffle) puts the keyboard away, without dismissing it on song auto-advance.
+        .onChange(of: dismissTrigger) { focused = false }
     }
 }
 
@@ -435,12 +458,14 @@ struct SongList: View {
     var query: Binding<String>? = nil
     /// Songs found by their lyrics: the matching line.
     var lyricLines: [URL: String] = [:]
+    @State private var dismissSearch = 0
 
     var body: some View {
         let currentID = player.current?.id
+        let firstID = tracks.first?.id
         List {
             if let query {
-                LibrarySearchField(text: query)
+                LibrarySearchField(text: query, dismissTrigger: dismissSearch)
                     .listRowInsets(EdgeInsets(top: 14, leading: 20, bottom: 14, trailing: 20))
                     .listRowSeparator(.hidden)
             }
@@ -449,10 +474,10 @@ struct SongList: View {
                 HStack(spacing: 16) {
                     // The tap that closes a song's ⋯ menu must not start playback (same guard as the rows).
                     Button {
-                        if !MenuGuard.swallowTap() { Haptic.tap(.medium); player.playAll(tracks, shuffled: false) }
+                        if !MenuGuard.swallowTap() { dismissSearch &+= 1; Haptic.tap(.medium); player.playAll(tracks, shuffled: false) }
                     } label: { BigButtonLabel(title: "Play", icon: "play.fill") }
                     Button {
-                        if !MenuGuard.swallowTap() { Haptic.tap(.medium); player.playAll(tracks, shuffled: true) }
+                        if !MenuGuard.swallowTap() { dismissSearch &+= 1; Haptic.tap(.medium); player.playAll(tracks, shuffled: true) }
                     } label: { BigButtonLabel(title: "Shuffle", icon: "shuffle") }
                 }
                 .buttonStyle(RowPressStyle())
@@ -461,10 +486,13 @@ struct SongList: View {
                 .listRowSeparator(.hidden)
             }
             ForEach(tracks) { t in
-                TrackRow(track: t, list: tracks, playing: t.id == currentID, favorite: player.isFavorite(t), lyricLine: lyricLines[t.url])
+                TrackRow(track: t, playing: t.id == currentID, favorite: player.isFavorite(t), lyricLine: lyricLines[t.url]) {
+                    dismissSearch &+= 1
+                    player.play(t, in: tracks)
+                }
                     // Apple Music's 56 pt rows: 48 pt cover 20 pt from the edge, ⋯ 34 pt from the other edge.
                     .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 14))
-                    .listRowSeparator(t.id == tracks.first?.id ? .hidden : .automatic, edges: .top)
+                    .listRowSeparator(t.id == firstID ? .hidden : .automatic, edges: .top)
                     .contextMenu { TrackActions(track: t) }
                     .tint(.primary) // white menu icons, like Apple Music
                     // Swipe right = Add to Queue, like Apple Music. A full swipe triggers it straight away.
@@ -586,15 +614,13 @@ struct DeleteConfirm: ViewModifier {
 
 /// Reads its own player state: only the playing row redraws on play/pause.
 struct TrackRow: View {
-    @Environment(Player.self) private var player
     let track: Track
-    /// The list this row sits in: it's what plays after this song.
-    var list: [Track]? = nil
     /// Passed in (not read from the player here), so a song change redraws only the old and new playing rows.
     var playing = false
     var favorite = false
     /// Found by its lyrics: this line shows instead of the artist.
     var lyricLine: String? = nil
+    let onPlay: () -> Void
 
     var body: some View {
         HStack(spacing: 4) {
@@ -603,7 +629,7 @@ struct TrackRow: View {
                 .foregroundStyle(.secondary)
                 .opacity(favorite ? 1 : 0)
                 .frame(width: 12)
-            Button { if !MenuGuard.swallowTap() { player.play(track, in: list) } } label: {
+            Button { if !MenuGuard.swallowTap() { onPlay() } } label: {
                 HStack(spacing: 12) {
                     ArtworkView(url: track.url, size: 48, radius: 5)
                         .overlay { if playing { PlayingBadge() } }
@@ -712,7 +738,13 @@ struct ArtworkView: View {
         .frame(width: size, height: size)
         .clipShape(.rect(cornerRadius: radius))
         .task(id: LoadID(url: url, reload: reload)) {
-            guard let url, Artwork.cached(url, px: px) == nil else { return }
+            guard let url else { return }
+            // Keep our own reference even on an NSCache hit so >diskMaxPx covers don't turn gray if evicted while visible.
+            if let hit = Artwork.cached(url, px: px) {
+                img = hit
+                loadedURL = url
+                return
+            }
             let loaded = await Artwork.load(url, px: px)
             guard !Task.isCancelled else { return }
             img = loaded
@@ -981,24 +1013,18 @@ struct NowPlayingView: View {
     /// One cover view that follows whichever spot is showing (big, or small next to the title). The spots are empty, so
     /// when they swap only this moves: no second copy fading in or out, which flickered as it reached the small size.
     private var movingCover: some View {
-        artImage
+        let big = pane == .art
+        return artImage
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipShape(ArtShape())
-            .background {
-                // The shadow follows the size too: full under the big cover, gone on the small one.
-                GeometryReader { g in
-                    let s = min(max((g.size.width - 60) / 200, 0), 1)
-                    ArtShape()
-                        .fill(.black.opacity(0.35 * s))
-                        .blur(radius: (player.isPlaying ? 28 : 10) * s)
-                        .offset(y: (player.isPlaying ? 16 : 6) * s)
-                }
-                .allowsHitTesting(false)
-            }
-            .matchedGeometryEffect(id: pane == .art ? "bigArt" : "smallArt", in: ns, isSource: false)
+            // Hardware-composited shadow instead of a full-size offscreen blur pass on every animation frame.
+            .shadow(color: .black.opacity(big ? 0.35 : 0),
+                    radius: big ? (player.isPlaying ? 24 : 10) : 0,
+                    y: big ? (player.isPlaying ? 14 : 6) : 0)
+            .matchedGeometryEffect(id: big ? "bigArt" : "smallArt", in: ns, isSource: false)
             .offset(x: coverShift)
             .animation(.spring(response: 0.45, dampingFraction: 0.72), value: player.isPlaying)
-            .onTapGesture { if pane != .art { setPane(pane) } }
+            .onTapGesture { if !big { setPane(pane) } }
     }
 
     private func titleRow(small: Bool) -> some View {
@@ -1120,6 +1146,7 @@ struct LivingBackground: View {
 /// A line that slides along when it's too long to fit, like Apple Music's player: waits, glides through once with a
 /// copy following, waits again. Short text just sits still (no timer at all then).
 struct MarqueeText: View {
+    @Environment(\.scenePhase) private var phase
     let text: String
     let font: Font
     @State private var textWidth: CGFloat = 0
@@ -1127,7 +1154,7 @@ struct MarqueeText: View {
     @State private var offset: CGFloat = 0
     private let gap: CGFloat = 40
 
-    private struct Run: Hashable { let text: String; let over: Bool; let width: CGFloat }
+    private struct Run: Hashable { let text: String; let over: Bool; let width: CGFloat; let active: Bool }
 
     var body: some View {
         let over = boxWidth > 0 && textWidth > boxWidth + 1
@@ -1158,11 +1185,11 @@ struct MarqueeText: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text)
-            .task(id: Run(text: text, over: over, width: textWidth)) {
+            .task(id: Run(text: text, over: over, width: textWidth, active: phase == .active)) {
                 var t = Transaction()
                 t.disablesAnimations = true
                 withTransaction(t) { offset = 0 }
-                guard over else { return }
+                guard over, phase == .active else { return }
                 let dist = textWidth + gap
                 let dur = Double(dist / 32)
                 while !Task.isCancelled {
@@ -1282,7 +1309,11 @@ struct QueueList: View {
     @AppStorage("coverColor") private var coverColor = true
     @State private var drag: QueueDrag?
     @State private var target = 0
-    @State private var geo = QueueScroll()
+    /// Live scroll metrics kept outside SwiftUI state so normal scrolling doesn't rebuild all 200 rows every frame.
+    @State private var scrollBox = QueueScrollBox()
+    @State private var scrolled = false
+    /// Synced with scroll offset only while actively dragging a row.
+    @State private var dragScrollY: CGFloat = 0
     @State private var scroll = ScrollPosition(edge: .top)
     @State private var autoScroll: Task<Void, Never>?
     /// Goes false even when the drag is cancelled (player closed, a call), which onEnded doesn't report.
@@ -1293,6 +1324,10 @@ struct QueueList: View {
 
     var body: some View {
         let up = player.upcoming
+        let upTotal = player.upcomingTotalCount
+        // Repeat All with ≤ 100 songs appends the wrapped current anchor at the end; exclude it from drag bounds.
+        let upDraggable = player.repeatMode == .one ? 0
+            : (player.upcomingEndsWithWrappedAnchor ? max(0, up.count - 1) : up.count)
         // A plain VStack keeps the held row alive during auto-scroll, but VStack renders every child eagerly.
         // Cap each section so a very long queue can't create hundreds of rows just to show the top of the list.
         let next = Array(player.upNext.prefix(100))
@@ -1321,7 +1356,7 @@ struct QueueList: View {
                     }
                     .padding(.leading, 24).padding(.trailing, 20).padding(.top, 14).padding(.bottom, 6)
                     ForEach(Array(next.enumerated()), id: \.offset) { i, t in
-                        row(t, index: i, part: .next, count: next.count) { player.playFromQueue(t, at: i) }
+                        row(t, index: i, part: .next, draggableCount: next.count) { player.playFromQueue(t, at: i) }
                     }
                     if player.upNext.count > next.count {
                         Text("…and \(player.upNext.count - next.count) more")
@@ -1335,14 +1370,11 @@ struct QueueList: View {
                 if !up.isEmpty {
                     QueueHeader(text: player.shuffle ? "Up Next · Shuffled" : "Up Next")
                         .padding(.leading, 24).padding(.top, 14).padding(.bottom, 6)
-                    // Capped like Playing Next: Up Next is the whole rest of the list, and with a big library the
-                    // eager VStack built a row for every song each time the queue opened.
-                    let shown = Array(up.prefix(100))
-                    ForEach(Array(shown.enumerated()), id: \.offset) { i, t in
-                        row(t, index: i, part: .upcoming, count: shown.count) { player.jump(to: t) }
+                    ForEach(Array(up.enumerated()), id: \.offset) { i, t in
+                        row(t, index: i, part: .upcoming, draggableCount: upDraggable) { player.jump(to: t) }
                     }
-                    if up.count > shown.count {
-                        Text("…and \(up.count - shown.count) more")
+                    if upTotal > up.count {
+                        Text("…and \(upTotal - up.count) more")
                             .font(.footnote)
                             .foregroundStyle(.white.opacity(0.55))
                             .padding(.leading, 24)
@@ -1356,13 +1388,18 @@ struct QueueList: View {
         // Rows fade out softly at the top and bottom instead of being sliced off under the header.
         // The top fade only kicks in once scrolled, so it never dims the shuffle/repeat pills.
         .mask {
-            LinearGradient(stops: [.init(color: geo.y > 2 ? .clear : .black, location: 0), .init(color: .black, location: 0.05),
+            LinearGradient(stops: [.init(color: scrolled ? .clear : .black, location: 0), .init(color: .black, location: 0.05),
                                    .init(color: .black, location: 0.94), .init(color: .clear, location: 1)],
                            startPoint: .top, endPoint: .bottom)
         }
         .onScrollGeometryChange(for: QueueScroll.self) {
             QueueScroll(y: $0.contentOffset.y, view: $0.containerSize.height, content: $0.contentSize.height)
-        } action: { _, g in geo = g }
+        } action: { _, g in
+            scrollBox.geo = g
+            let isScrolled = g.y > 2
+            if isScrolled != scrolled { scrolled = isScrolled }
+            if drag != nil { dragScrollY = g.y }
+        }
         .scrollDisabled(drag != nil)
         .coordinateSpace(.named("queue"))
         .buttonStyle(RowPressStyle())
@@ -1377,13 +1414,14 @@ struct QueueList: View {
         .onDisappear { autoScroll?.cancel() }
     }
 
-    private func row(_ t: Track, index i: Int, part: QueuePart, count: Int, play: @escaping () -> Void) -> some View {
+    private func row(_ t: Track, index i: Int, part: QueuePart, draggableCount: Int, play: @escaping () -> Void) -> some View {
+        let canDrag = i < draggableCount
         let held = drag?.part == part && drag?.from == i
         let y = offset(part, i)
         let song = Button { if !MenuGuard.swallowTap() { Haptic.tap(); play() } } label: { QueueRow(track: t) }
             .accessibilityActions {
-                if i > 0 { Button("Move Up") { commit(part, from: i, to: i - 1, track: t) } }
-                if i < count - 1 { Button("Move Down") { commit(part, from: i, to: i + 1, track: t) } }
+                if canDrag, i > 0 { Button("Move Up") { commit(part, from: i, to: i - 1, track: t) } }
+                if canDrag, i < draggableCount - 1 { Button("Move Down") { commit(part, from: i, to: i + 1, track: t) } }
             }
         return HStack(spacing: 0) {
             if part == .next {
@@ -1396,14 +1434,14 @@ struct QueueList: View {
             } else {
                 song
             }
-            // Repeat One's single "Up Next" row is the current song coming round again; there is no order to drag.
-            if part != .upcoming || player.repeatMode != .one {
+            // Repeat One and Repeat All's wrapped anchor row have no draggable order slot.
+            if canDrag {
                 Image(systemName: "line.3.horizontal")
                     .font(.body)
                     .foregroundStyle(.white.opacity(0.45))
                     .frame(width: 44, height: Self.rowHeight)
                     .contentShape(.rect)
-                    .gesture(handleDrag(part, i, count, t))
+                    .gesture(handleDrag(part, i, draggableCount, t))
                     .accessibilityHidden(true)
             }
         }
@@ -1428,7 +1466,7 @@ struct QueueList: View {
 
     private func offset(_ part: QueuePart, _ i: Int) -> CGFloat {
         guard let d = drag, d.part == part else { return 0 }
-        if i == d.from { return d.moved + geo.y - d.startY }
+        if i == d.from { return d.moved + dragScrollY - d.startY }
         if d.from < target, i > d.from, i <= target { return -Self.rowHeight }
         if target < d.from, i >= target, i < d.from { return Self.rowHeight }
         return 0
@@ -1446,7 +1484,9 @@ struct QueueList: View {
                 if drag == nil {
                     // Don't start a new drag (with the old finger's whole movement) on whatever row is here now.
                     guard !dragCancelled else { return }
-                    drag = QueueDrag(part: part, from: i, track: t, startY: geo.y)
+                    let y0 = scrollBox.geo.y
+                    dragScrollY = y0
+                    drag = QueueDrag(part: part, from: i, track: t, startY: y0)
                     target = i
                     Haptic.tap()
                     startAutoScroll(count)
@@ -1462,7 +1502,7 @@ struct QueueList: View {
 
     private func updateTarget(_ count: Int) {
         guard let d = drag, !d.dropping else { return }
-        let shift = d.moved + geo.y - d.startY
+        let shift = d.moved + dragScrollY - d.startY
         let t = min(max(d.from + Int((shift / Self.rowHeight).rounded()), 0), max(count - 1, 0))
         if t != target { target = t; Haptic.select() }
     }
@@ -1472,14 +1512,18 @@ struct QueueList: View {
         autoScroll?.cancel()
         autoScroll = Task { @MainActor in
             while !Task.isCancelled, let d = drag, !d.dropping {
+                let g = scrollBox.geo
                 let edge: CGFloat = 60
                 var step: CGFloat = 0
                 if d.finger < edge { step = -(edge - max(d.finger, 0)) / edge * 9 }
-                else if d.finger > geo.view - edge { step = (min(d.finger, geo.view) - (geo.view - edge)) / edge * 9 }
-                let y = min(max(geo.y + step, 0), max(0, geo.content - geo.view))
-                if abs(y - geo.y) > 0.1 {
+                else if d.finger > g.view - edge { step = (min(d.finger, g.view) - (g.view - edge)) / edge * 9 }
+                let y = min(max(g.y + step, 0), max(0, g.content - g.view))
+                if abs(y - g.y) > 0.1 {
                     scroll.scrollTo(y: y)
-                    geo.y = y
+                    scrollBox.geo.y = y
+                    dragScrollY = y
+                    let isScrolled = y > 2
+                    if isScrolled != scrolled { scrolled = isScrolled }
                     updateTarget(count)
                 }
                 try? await Task.sleep(for: .milliseconds(16))
@@ -1493,7 +1537,7 @@ struct QueueList: View {
         guard var d = drag, !d.dropping else { return }
         let to = target
         d.dropping = true
-        d.moved = CGFloat(to - d.from) * Self.rowHeight - (geo.y - d.startY)
+        d.moved = CGFloat(to - d.from) * Self.rowHeight - (dragScrollY - d.startY)
         withAnimation(.snappy(duration: 0.22)) { drag = d }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(240))
@@ -1515,6 +1559,10 @@ struct QueueList: View {
         let dest = min(to > from ? to + 1 : to, list.count)
         if part == .next { player.moveQueue(IndexSet(integer: from), dest) } else { player.moveUpcoming(IndexSet(integer: from), dest) }
     }
+}
+
+final class QueueScrollBox {
+    var geo = QueueScroll()
 }
 
 enum QueuePart { case next, upcoming }
@@ -1731,8 +1779,14 @@ struct VolumeBar: View {
 
 final class VolumeHost {
     weak var view: MPVolumeView?
+    private weak var cachedSlider: UISlider?
     func set(_ value: Float) {
-        // The slider isn't guaranteed to be a direct subview on every iOS: look through the whole view tree.
+        guard let root = view else { return }
+        if let s = cachedSlider, s.isDescendant(of: root) {
+            s.value = value
+            return
+        }
+        // The slider isn't guaranteed to be a direct subview on every iOS: look once through the view tree and cache it.
         func slider(in view: UIView) -> UISlider? {
             if let s = view as? UISlider { return s }
             for sub in view.subviews {
@@ -1740,7 +1794,10 @@ final class VolumeHost {
             }
             return nil
         }
-        if let root = view, let s = slider(in: root) { s.value = value }
+        if let s = slider(in: root) {
+            cachedSlider = s
+            s.value = value
+        }
     }
 }
 
@@ -1818,9 +1875,12 @@ struct SongStatsView: View {
         let key = track.url.lastPathComponent
         let secs = s.songs[key] ?? 0
         let plays = s.songPlays[key] ?? 0
-        // Same order as Top Songs: plays first, then time.
-        let ranked = s.songs.sorted { (s.songPlays[$0.key] ?? 0, $0.value) > (s.songPlays[$1.key] ?? 0, $1.value) }
-        let rank = ranked.firstIndex { $0.key == key }.map { $0 + 1 }
+        // Single-pass rank (same order as Top Songs: plays first, then time) without sorting the whole library.
+        let rank: Int? = s.songs[key] != nil ? 1 + s.songs.reduce(0) { acc, pair in
+            let p = s.songPlays[pair.key] ?? 0
+            return acc + ((p > plays || (p == plays && pair.value > secs)) ? 1 : 0)
+        } : nil
+        let rankedCount = s.songs.count
         NavigationStack {
             List {
                 Section {
@@ -1839,7 +1899,7 @@ struct SongStatsView: View {
                 Section("Listening") {
                     LabeledContent("Plays", value: "\(plays)")
                     LabeledContent("Time Listened", value: secs < 1 ? "None yet" : StatsView.time(secs))
-                    if let rank, secs >= 1 { LabeledContent("Rank", value: "#\(rank) of \(ranked.count) songs") }
+                    if let rank, secs >= 1 { LabeledContent("Rank", value: "#\(rank) of \(rankedCount) songs") }
                     if s.seconds > 0, secs >= 1 {
                         LabeledContent("Share of All Listening", value: (secs / s.seconds).formatted(.percent.precision(.fractionLength(0...1))))
                     }

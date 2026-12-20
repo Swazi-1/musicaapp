@@ -176,15 +176,24 @@ enum Artwork {
     nonisolated(unsafe) private static var generation: [String: Int] = [:]
     /// Keys with no saved cover on disk yet, so a loading row doesn't re-read the disk on every redraw.
     nonisolated(unsafe) private static var diskMisses = Set<NSString>()
+    /// Coalesces concurrent loads for the same (song, size, generation) so two views never decode the same file twice.
+    nonisolated(unsafe) private static var inFlight: [String: Task<UIImage?, Never>] = [:]
 
-    private static func key(_ url: URL, _ px: CGFloat) -> NSString {
-        let n = url.lastPathComponent
-        return "\(n)#\(Int(px))#\(lock.withLock { generation[n] ?? 0 })" as NSString
+    private static func currentGeneration(_ url: URL) -> Int {
+        lock.withLock { generation[url.lastPathComponent] ?? 0 }
     }
 
-    /// Small covers (list rows, mini player) are also saved as little JPEGs in Caches,
+    private static func keyString(_ url: URL, _ px: CGFloat, gen: Int) -> String {
+        "\(url.lastPathComponent)#\(Int(px))#\(gen)"
+    }
+
+    private static func key(_ url: URL, _ px: CGFloat) -> NSString {
+        keyString(url, px, gen: currentGeneration(url)) as NSString
+    }
+
+    /// Small covers (list rows, mini player, stats) share one canonical JPEG in Caches,
     /// so after iOS closes the app they show on the first frame instead of loading in.
-    private static let diskMaxPx: CGFloat = 300
+    private static let diskMaxPx: CGFloat = 192
     private static let diskDir: URL = {
         let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("art", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
@@ -194,7 +203,7 @@ enum Artwork {
     /// Where the saved covers live, for Settings → Storage.
     static var folder: URL { diskDir }
 
-    /// File name → hashed prefix. Worked out once per song: `anySmall` checks up to 10 sizes on every song change.
+    /// File name → hashed prefix. Worked out once per song.
     nonisolated(unsafe) private static var prefixes: [String: String] = [:]
     private static let hex = Array("0123456789abcdef".utf8)
 
@@ -212,73 +221,85 @@ enum Artwork {
         return p
     }
 
-    private static func diskURL(_ url: URL, _ px: CGFloat) -> URL {
-        diskDir.appendingPathComponent("\(diskPrefix(url))-\(Int(px))", isDirectory: false)
+    private static func diskURL(_ url: URL) -> URL {
+        diskDir.appendingPathComponent("\(diskPrefix(url))-\(Int(diskMaxPx))", isDirectory: false)
     }
+
+    private static func slot(_ px: CGFloat) -> CGFloat { px <= diskMaxPx ? diskMaxPx : px }
 
     /// Deleted songs' covers go too (a new song with the same file name must not show the old cover).
     static func forget(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         // Memory keys are per pixel size and NSCache can't list them: a new generation makes only these songs miss.
-        lock.withLock { for u in urls { generation[u.lastPathComponent, default: 0] += 1 } }
-        let gone = Set(urls.map { diskPrefix($0) })
-        let fm = FileManager.default
-        for f in (try? fm.contentsOfDirectory(atPath: diskDir.path)) ?? [] {
-            guard let dash = f.firstIndex(of: "-"), gone.contains(String(f[..<dash])) else { continue }
-            try? fm.removeItem(at: diskDir.appendingPathComponent(f, isDirectory: false))
+        lock.withLock {
+            for u in urls { generation[u.lastPathComponent, default: 0] += 1 }
+            diskMisses.removeAll()
         }
+        // Delete each song's canonical disk thumbnail directly (no full-folder scan on the main thread).
+        let fm = FileManager.default
+        for u in urls { try? fm.removeItem(at: diskURL(u)) }
         // Rows keep their own copy of a loaded image; tell them this song's cover is no longer current.
         NotificationCenter.default.post(name: Self.cacheCleared, object: Set(urls))
     }
 
     /// Instant cache check: .some(image), .some(nil) when the song has no art, nil when not loaded yet.
     static func cached(_ url: URL, px: CGFloat) -> UIImage?? {
-        let k = key(url, px)
+        let s = slot(px)
+        let k = key(url, s)
         if let hit = cache.object(forKey: k) { return .some(hit as? UIImage) }
         if lock.withLock({ diskMisses.contains(k) }) { return nil }
         // Saved on disk from an earlier launch: a few KB. `UIImage(data:)` decodes lazily, unlike
         // `preparingForDisplay()`, which Apple documents as synchronous and says not to use on the main thread.
         // This method is called from view bodies, so it must stay cheap.
-        guard px <= diskMaxPx else { return nil }
-        guard let data = FileManager.default.contents(atPath: diskURL(url, px).path) else {
-            lock.withLock { _ = diskMisses.insert(k) }
+        guard s <= diskMaxPx else { return nil }
+        guard let data = FileManager.default.contents(atPath: diskURL(url).path) else {
+            lock.withLock {
+                if diskMisses.count > 4096 { diskMisses.removeAll() }
+                _ = diskMisses.insert(k)
+            }
             return nil
         }
         let img = data.isEmpty ? nil : UIImage(data: data)
-        remember(img, url, px)
+        remember(img, key: k)
         return .some(img)
     }
 
-    /// Every size the app shows small covers at (points × 2x/3x screens), biggest first. Checking these few files
-    /// replaces listing the whole covers folder (thousands of files) on every song change.
-    private static let smallSizes: [Int] = Array(Set([150, 152, 64, 48, 44, 40, 32].flatMap { [$0 * 2, $0 * 3] }
-        .filter { CGFloat($0) <= diskMaxPx })).sorted(by: >)
-
-    /// The biggest small copy saved on disk for this song (list rows, mini player), or nil if there's none or it has no art.
+    /// The small copy saved on disk/memory for this song (list rows, mini player), or nil if there's none or it has no art.
     static func anySmall(_ url: URL) -> UIImage? {
-        for px in smallSizes {
-            if let hit = cached(url, px: CGFloat(px)), let img = hit { return img }
-        }
+        if case .some(let img) = cached(url, px: diskMaxPx) { return img }
         return nil
     }
 
     static func load(_ url: URL, px: CGFloat) async -> UIImage? {
-        if let hit = cached(url, px: px) { return hit }
-        let (img, sure) = await decode(url, px: px)
-        // A cancelled or failed load (row scrolled away, file busy) isn't "no art": don't remember it, or the empty
-        // marker on disk would hide the cover for good.
-        if img == nil, Task.isCancelled || !sure { return nil }
-        remember(img, url, px)
-        if px <= diskMaxPx {
-            // An empty file means "this song has no art".
-            try? (img?.jpegData(compressionQuality: 0.85) ?? Data()).write(to: diskURL(url, px), options: .atomic)
+        let s = slot(px)
+        if let hit = cached(url, px: s) { return hit }
+        let gen = currentGeneration(url)
+        let ks = keyString(url, s, gen: gen)
+        let k = ks as NSString
+        let task: Task<UIImage?, Never> = lock.withLock {
+            if let existing = inFlight[ks] { return existing }
+            let t = Task<UIImage?, Never> {
+                defer { lock.withLock { _ = inFlight.removeValue(forKey: ks) } }
+                let (img, sure) = await decode(url, px: s)
+                // A failed load (file busy) isn't "no art": don't remember it, or the empty marker would hide the cover.
+                if img == nil, !sure { return nil }
+                // If `forget` ran while decoding, drop this stale cover instead of poisoning the new generation.
+                guard currentGeneration(url) == gen else { return nil }
+                remember(img, key: k)
+                if s <= diskMaxPx {
+                    // An empty file means "this song has no art".
+                    try? (img?.jpegData(compressionQuality: 0.85) ?? Data()).write(to: diskURL(url), options: .atomic)
+                }
+                return img
+            }
+            inFlight[ks] = t
+            return t
         }
-        return img
+        return await task.value
     }
 
-    private static func remember(_ img: UIImage?, _ url: URL, _ px: CGFloat) {
+    private static func remember(_ img: UIImage?, key k: NSString) {
         let cost = img?.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
-        let k = key(url, px)
         lock.withLock { _ = diskMisses.remove(k) }
         cache.setObject((img as AnyObject?) ?? NSNull(), forKey: k, cost: cost)
     }
@@ -318,55 +339,53 @@ enum Artwork {
 
     static func shades(of img: UIImage) -> Shades {
         if let s = objc_getAssociatedObject(img, shadesKey) as? Shades { return s }
-        let s = Shades(background: background(of: img), palette: palette(of: img))
+        let s = computeShades(of: img)
         objc_setAssociatedObject(img, shadesKey, s, .OBJC_ASSOCIATION_RETAIN)
         return s
     }
 
-    /// Averages the art down to 8×8 pixels, then keeps the hue but caps brightness so white text stays readable.
-    static func background(of img: UIImage) -> Color {
-        guard let cg = img.cgImage else { return defaultBackground }
-        var px = [UInt8](repeating: 0, count: 8 * 8 * 4)
-        let ok = px.withUnsafeMutableBytes { buf -> Bool in
-            guard let ctx = CGContext(data: buf.baseAddress, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 32,
-                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return false }
-            ctx.interpolationQuality = .medium
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 8, height: 8))
-            return true
-        }
-        guard ok else { return defaultBackground }
-        var r = 0, g = 0, b = 0
-        for i in stride(from: 0, to: px.count, by: 4) { r += Int(px[i]); g += Int(px[i + 1]); b += Int(px[i + 2]) }
-        let n = CGFloat(64 * 255)
-        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
-        UIColor(red: CGFloat(r) / n, green: CGFloat(g) / n, blue: CGFloat(b) / n, alpha: 1).getHue(&h, saturation: &s, brightness: &v, alpha: nil)
-        return Color(hue: h, saturation: min(s, 0.6), brightness: min(max(v, 0.22), 0.42))
-    }
-
     static let defaultPalette = [Color](repeating: Color(white: 0.18), count: 9)
 
-    /// The cover shrunk to 3×3 pixels: each spot keeps the color of its part of the cover, toned down like `background`
-    /// so white text stays readable. Feeds the player's moving mesh, so its colors sit where they are on the cover.
-    static func palette(of img: UIImage) -> [Color] {
-        guard let cg = img.cgImage else { return defaultPalette }
-        var px = [UInt8](repeating: 0, count: 3 * 3 * 4)
+    /// One 6×6 downsample feeds both the overall background (all 36 pixels) and the 3×3 moving mesh (each 2×2 block),
+    /// halving image resampling work on song changes while keeping colors readable under white text.
+    private static func computeShades(of img: UIImage) -> Shades {
+        guard let cg = img.cgImage else { return Shades(background: defaultBackground, palette: defaultPalette) }
+        var px = [UInt8](repeating: 0, count: 6 * 6 * 4)
         let ok = px.withUnsafeMutableBytes { buf -> Bool in
-            guard let ctx = CGContext(data: buf.baseAddress, width: 3, height: 3, bitsPerComponent: 8, bytesPerRow: 12,
+            guard let ctx = CGContext(data: buf.baseAddress, width: 6, height: 6, bitsPerComponent: 8, bytesPerRow: 24,
                                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
             else { return false }
             ctx.interpolationQuality = .medium
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 3, height: 3))
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 6, height: 6))
             return true
         }
-        guard ok else { return defaultPalette }
-        return stride(from: 0, to: px.count, by: 4).map { i in
-            var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
-            UIColor(red: CGFloat(px[i]) / 255, green: CGFloat(px[i + 1]) / 255, blue: CGFloat(px[i + 2]) / 255, alpha: 1)
-                .getHue(&h, saturation: &s, brightness: &v, alpha: nil)
-            // Pushed a bit livelier than the cover's average (3×3 blends wash colors out), still dark enough for white text.
-            return Color(hue: h, saturation: min(s * 1.5, 0.85), brightness: min(max(v * 1.1, 0.22), 0.58))
+        guard ok else { return Shades(background: defaultBackground, palette: defaultPalette) }
+
+        var totalR = 0, totalG = 0, totalB = 0
+        var colors: [Color] = []
+        colors.reserveCapacity(9)
+        for row in 0..<3 {
+            for col in 0..<3 {
+                var r = 0, g = 0, b = 0
+                for dy in 0..<2 {
+                    for dx in 0..<2 {
+                        let i = ((row * 2 + dy) * 6 + (col * 2 + dx)) * 4
+                        r += Int(px[i]); g += Int(px[i + 1]); b += Int(px[i + 2])
+                    }
+                }
+                totalR += r; totalG += g; totalB += b
+                var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
+                UIColor(red: CGFloat(r) / 1020, green: CGFloat(g) / 1020, blue: CGFloat(b) / 1020, alpha: 1)
+                    .getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+                colors.append(Color(hue: h, saturation: min(s * 1.5, 0.85), brightness: min(max(v * 1.1, 0.22), 0.58)))
+            }
         }
+        let n = CGFloat(36 * 255)
+        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0
+        UIColor(red: CGFloat(totalR) / n, green: CGFloat(totalG) / n, blue: CGFloat(totalB) / n, alpha: 1)
+            .getHue(&h, saturation: &s, brightness: &v, alpha: nil)
+        let bg = Color(hue: h, saturation: min(s, 0.6), brightness: min(max(v, 0.22), 0.42))
+        return Shades(background: bg, palette: colors)
     }
 
     /// Shown on the lock screen when a song has no cover art.
@@ -414,6 +433,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var nowPlayingBridge: AnyObject?
     /// Set through `show(_:)`, which also sets the colors made from it.
     private(set) var art: UIImage?
+    /// Bumped when the playing song's cover is replaced so iOS 27 NowPlaying refreshes its cached cover.
+    private(set) var artworkVersion = 0
     /// Nine colors from the cover, row by row (top left first), for the moving background in the full player.
     private(set) var palette = Artwork.defaultPalette
     private(set) var background = Artwork.defaultBackground
@@ -490,31 +511,36 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     nonisolated static let exts: Set<String> = ["mp3", "m4a", "m4b", "aac", "wav", "aif", "aiff", "aifc", "flac", "caf"]
 
     /// Songs live in a private folder inside the app (Library/Application Support/Music) that the Files app can't see.
-    /// Older versions kept them in Documents, which Files shows: those are moved over once.
-    /// A move is a rename on the same disk: the very same files, same quality, same "added" date.
     nonisolated private static func musicFolder() -> URL {
         let fm = FileManager.default
         let music = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Music", isDirectory: true)
         try? fm.createDirectory(at: music, withIntermediateDirectories: true)
-        // An import or restore killed between its temp copy and the final rename leaves a hidden ".incoming-" file.
-        // It is not a song, and the library/storage screens skip hidden files, so it would leak forever.
+        return music
+    }
+
+    /// Background startup housekeeping: clean stray `.incoming-` temps, migrate legacy Documents audio files,
+    /// and return any stranded `Documents/Inbox` files to import through the normal deduplicated path.
+    nonisolated private static func startupHousekeeping(music: URL) -> [URL] {
+        let fm = FileManager.default
         for old in (try? fm.contentsOfDirectory(at: music, includingPropertiesForKeys: nil, options: [])) ?? []
         where old.lastPathComponent.hasPrefix(".incoming-") {
             try? fm.removeItem(at: old)
         }
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        for folder in [docs, docs.appendingPathComponent("Inbox", isDirectory: true)] {
-            let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
-            for u in files where exts.contains(u.pathExtension.lowercased()) {
-                // Leave a file the player can't open where it is; the import path will report it to the user.
-                guard opens(u) else { continue }
-                let dest = music.appendingPathComponent(u.lastPathComponent, isDirectory: false)
-                // Never overwrite: a clash leaves the old file where it is.
-                if !fm.fileExists(atPath: dest.path) { try? fm.moveItem(at: u, to: dest) }
+        var moved: [URL] = []
+        for u in (try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+        where exts.contains(u.pathExtension.lowercased()) {
+            guard audioDuration(u) != nil else { continue }
+            let dest = music.appendingPathComponent(u.lastPathComponent, isDirectory: false)
+            if !fm.fileExists(atPath: dest.path), (try? fm.moveItem(at: u, to: dest)) != nil {
+                moved.append(dest)
             }
         }
-        return music
+        if !moved.isEmpty { keepReadableWhenLocked(moved) }
+        let inbox = docs.appendingPathComponent("Inbox", isDirectory: true)
+        return ((try? fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? [])
+            .filter { exts.contains($0.pathExtension.lowercased()) }
     }
 
     var time: TimeInterval { audio?.currentTime ?? 0 }
@@ -547,6 +573,21 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         return rest
     }
 
+    /// True when `upcoming`'s last row is the wrapped-around current anchor (Repeat All with ≤ 100 songs).
+    var upcomingEndsWithWrappedAnchor: Bool {
+        guard repeatMode == .all, let a = anchor else { return false }
+        let o = order
+        return o.count <= 100 && o.contains(a)
+    }
+
+    /// Full count of upcoming songs (before the 100-row UI cap), so the queue can show "…and X more".
+    var upcomingTotalCount: Int {
+        if repeatMode == .one { return (upNext.isEmpty && current != nil) ? 1 : 0 }
+        let o = order
+        guard let a = anchor, let i = o.firstIndex(of: a) else { return o.count }
+        return repeatMode == .all ? o.count : o.count - 1 - i
+    }
+
     override init() {
         super.init()
         // A relaunch while a song was playing: its 30-second play already counted, don't count it again.
@@ -566,16 +607,22 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         if let data = try? Data(contentsOf: libraryFile),
            let items = try? JSONDecoder().decode([SavedTrack].self, from: data) {
             tracks = items.map { Track(url: dir.appendingPathComponent($0.name, isDirectory: false), title: $0.title, artist: $0.artist, added: $0.added) }
-            syncAfterLibraryChange()
             restore()
         }
+        let d = dir
         Task {
+            let inbox = await Task.detached(priority: .utility) { Self.startupHousekeeping(music: d) }.value
+            if !inbox.isEmpty { await importFiles(inbox) }
             await reload()
             restore()
         }
-        // Songs added by earlier versions may still be locked away while the phone is locked (see keepReadableWhenLocked).
-        let d = dir
-        Task.detached(priority: .utility) { Self.keepReadableWhenLocked([d] + (Self.audioFiles(in: d) ?? [])) }
+        // One-time sweep so songs added by earlier versions stay readable while the phone is locked.
+        if !UserDefaults.standard.bool(forKey: "migratedFileProtection") {
+            Task.detached(priority: .utility) {
+                Self.keepReadableWhenLocked([d] + (Self.audioFiles(in: d) ?? []))
+                UserDefaults.standard.set(true, forKey: "migratedFileProtection")
+            }
+        }
     }
 
     /// Songs must stay readable with the screen off. A file that arrives by AirDrop or "Open with" carries iOS's strictest
@@ -720,6 +767,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// player (and lock screen) holds its own image, so without this it kept the old cover until the next song.
     private func refreshCurrentArtwork() {
         guard let t = current else { return }
+        artworkVersion &+= 1
         show(Artwork.anySmall(t.url))
         lockArt = Artwork.nowPlaying(art ?? Artwork.placeholder)
         updateNowPlaying()
@@ -794,6 +842,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         let music = dir
         let art = Artwork.folder
         let lyrics = LyricsStore.folder
+        let lyricsIndex = LyricsIndex.file
         let queue = queueFile
         let library = libraryFile
         return await Task.detached(priority: .utility) {
@@ -802,7 +851,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             b.songCount = files.count
             b.songs = files.reduce(Int64(0)) { $0 + Self.bytes(of: $1) }
             b.artwork = Self.bytes(in: art)
-            b.lyrics = Self.bytes(in: lyrics)
+            b.lyrics = Self.bytes(in: lyrics) + Self.bytes(of: lyricsIndex)
             b.data = Self.bytes(of: queue) + Self.bytes(of: library) + Self.bytes(of: ListenStats.file)
             return b
         }.value
@@ -876,12 +925,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         return similarity(at, bt) >= 0.8
     }
 
-    /// True when the playback engine can open the file and it has a real duration. A file with an audio extension
-    /// but a broken/renamed body used to enter the library and only fail when the user pressed play.
-    nonisolated private static func opens(_ url: URL) -> Bool {
+    /// Duration when the playback engine can open the file and it has a real duration; nil otherwise.
+    nonisolated private static func audioDuration(_ url: URL) -> TimeInterval? {
         guard let player = try? AVAudioPlayer(contentsOf: url),
-              player.duration.isFinite, player.duration > 0 else { return false }
-        return true
+              player.duration.isFinite, player.duration > 0 else { return nil }
+        return player.duration
     }
 
     /// Copies through a file coordinator, so a file in iCloud Drive is downloaded and read with the daemon's cooperation.
@@ -904,7 +952,6 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         var skipped: [String] = []
         var replaced: [String] = []
         func size(_ u: URL) -> Int { (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1 }
-        func length(_ u: URL) -> TimeInterval? { (try? AVAudioPlayer(contentsOf: u))?.duration }
         // Library files by size, so an exact copy under another file name is caught too (only same-size files are compared).
         var bySize: [Int: [URL]] = [:]
         for f in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? [] {
@@ -943,7 +990,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 skipped.append(u.lastPathComponent)
                 continue
             }
-            guard opens(tmp) else {
+            guard let tmpDuration = audioDuration(tmp) else {
                 try? fm.removeItem(at: tmp)
                 skipped.append(u.lastPathComponent)
                 continue
@@ -964,7 +1011,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                     // Same name and size: only an exact copy is already in the library. A different file of the same
                     // size is a different song, so it gets "Name 2" instead of being dropped.
                     if fm.contentsEqual(atPath: dest.path, andPath: tmp.path) { dup = true; break }
-                } else if let a = length(dest), let b = length(tmp), abs(a - b) < 1 {
+                } else if let a = audioDuration(dest), abs(a - tmpDuration) < 1 {
                     // Same name, same length, another size: a re-tagged version. Tags confirm it's the same recording;
                     // otherwise it gets "Name 2" instead of destroying the old file.
                     let old = await tags(dest), new = await tags(tmp)
@@ -1024,8 +1071,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         LyricsIndex.shared.forget(t.url.lastPathComponent)
         pruneLists()
         // Like skipping: the queue or the list carries on (paused if it was paused) instead of everything stopping.
-        if wasCurrent, !advance(autoplay: wasPlaying) { stop() }
-        syncAfterLibraryChange()
+        if wasCurrent {
+            if !advance(autoplay: wasPlaying) { stop() }
+        } else {
+            replan()
+        }
         saveLibrary()
     }
 
@@ -1060,7 +1110,24 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             let kept = shuffled.filter { baseSet.contains($0) }
             let keptSet = Set(kept)
             shuffled = kept + base.filter { !keptSet.contains($0) }.shuffled()
+            ensureShuffleAhead()
         }
+    }
+
+    /// Shuffle never runs out: on the last song of a round (repeat off) a fresh round is lined up right after it.
+    /// Keeps the song that just played right before the anchor (when 3+ songs) so Previous still returns to it.
+    private func ensureShuffleAhead() {
+        guard shuffle, repeatMode == .off, let a = anchor, shuffled.count > 1, shuffled.last == a else { return }
+        let base = context ?? tracks
+        if shuffled.count > 2 {
+            let prev = shuffled[shuffled.count - 2]
+            if prev != a, base.contains(prev) {
+                let rest = base.filter { $0 != a && $0 != prev }.shuffled()
+                shuffled = [prev, a] + rest
+                return
+            }
+        }
+        reshuffle(first: a)
     }
 
     func isFavorite(_ t: Track) -> Bool { favorites.contains(t.url.lastPathComponent) }
@@ -1205,6 +1272,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 a.play()
             }
         }
+        if current?.url != t.url {
+            spectrumBands = nil
+            spectrumFailed = nil
+        }
         audio = a
         current = t
         lyricsFloor = ready == nil ? position : 0
@@ -1217,9 +1288,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         // Remember it now: if iOS kills the app in the background later, launch picks up on this song.
         UserDefaults.standard.set(t.url.lastPathComponent, forKey: "lastSong")
         UserDefaults.standard.set(position, forKey: "lastTime")
-        // Shuffle never runs out: on the last song of a round (repeat off) a fresh round is lined up right after it,
-        // instead of the music stopping with an empty Up Next (the round is saved, so it ran low across launches).
-        if shuffle, repeatMode == .off, let a = anchor, shuffled.count > 1, shuffled.last == a { reshuffle(first: a) }
+        ensureShuffleAhead()
         saveQueue()
         loadLyrics(t, duration: a.duration)
         // Art already in memory (the next song's is fetched ahead) shows on the same frame as the new title, also on
@@ -1239,7 +1308,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         if hit == nil {
             Task {
                 let img = await Artwork.forPlayer(t.url)
-                guard current == t else { return }
+                guard current?.url == t.url else { return }
                 show(img)
                 lockArt = Artwork.nowPlaying(img ?? Artwork.placeholder)
                 updateNowPlaying()
@@ -1278,9 +1347,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         gaplessTask = Task { [weak self] in
             // Crossfade is read when it's needed (and Settings re-plans on a change), so a new length counts for this song too.
             guard let self, await self.wait(untilLeft: max(6, self.crossfade + 5), a) else { return }
-            guard let t = self.gaplessNext(), let p = try? AVAudioPlayer(contentsOf: t.url) else { return }
+            guard let t = self.gaplessNext() else { return }
+            let u = t.url
+            // Open and buffer off the main thread so large FLAC/WAV files never hitch scrolling or animations.
+            let p = await Task.detached(priority: .userInitiated) { () -> AVAudioPlayer? in
+                guard let player = try? AVAudioPlayer(contentsOf: u) else { return nil }
+                player.prepareToPlay()
+                return player
+            }.value
+            guard !Task.isCancelled, self.audio === a, a.isPlaying, self.gaplessNext() == t, let p else { return }
             p.delegate = self
-            p.prepareToPlay()
             self.preload = (t, p, false)
             // Short songs never get more than half of themselves faded.
             let cf = min(self.crossfade, a.duration / 2, p.duration / 2)
@@ -1305,10 +1381,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// New song fades in while the old one fades out; the player shows the new song straight away.
     private func blend(from old: AVAudioPlayer, to p: AVAudioPlayer, track t: Track, over cf: TimeInterval) {
         endFade()
-        let target = old.volume
+        // Always fade up to full player volume: reading `old.volume` mid-fade caused permanent volume decay.
         p.volume = 0
         p.play()
-        p.setVolume(target, fadeDuration: cf)
+        p.setVolume(1, fadeDuration: cf)
         old.setVolume(0, fadeDuration: cf)
         fadingOut = old
         Task { [weak self] in
@@ -1386,6 +1462,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         // The saved copy is a few KB: read right away, so saved timed lyrics show on the same frame as the new song
         // (waiting for it flashed the loading spinner at every song change).
         let saved = LyricsStore.saved(key)
+        // A version picked by hand in Choose Lyrics always wins over embedded tags and LRCLIB.
+        if saved?.pinned == true {
+            lyrics = saved?.synced.flatMap { Lyrics(synced: $0, key: key) }
+                ?? saved?.plain.flatMap { Lyrics(plain: $0, key: key, online: true) }
+            lyricsLoading = false
+            return
+        }
         lyrics = saved?.synced.flatMap { Lyrics(synced: $0, key: key) }
         lyricsLoading = true
         lyricsTask = Task { [weak self] in
@@ -1551,8 +1634,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             .map { 0.15 + 0.75 * $0 }
     }
 
-    /// The loudness fallback above costs a little on every bit of audio: off whenever the bars aren't showing.
-    func stopMeter() { if audio?.isMeteringEnabled == true { audio?.isMeteringEnabled = false } }
+    /// The loudness fallback above costs a little on every bit of audio: off whenever the bars aren't showing,
+    /// and release the open FFT file/buffer so we don't keep a file descriptor pinned in the background.
+    func stopMeter() {
+        if audio?.isMeteringEnabled == true { audio?.isMeteringEnabled = false }
+        let s = spectrum
+        spectrumQueue.async { s.reset() }
+    }
 
     func toggle() { resume(!(audio?.isPlaying ?? false)) }
 
@@ -1572,8 +1660,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         guard let a = audio else { return }
         resume(false)
         a.currentTime = 0
+        // Starting over from 0:00 is a fresh listen if the user presses Play again.
+        listenedThisSong = 0
         // resume(false) saved the old spot: a relaunch must find it at the start too, as shown.
         UserDefaults.standard.set(0.0, forKey: "lastTime")
+        UserDefaults.standard.set(0.0, forKey: "listenedSeconds")
         seekCount &+= 1
         updateNowPlaying()
         releaseSession()
@@ -1629,6 +1720,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     func cycleRepeat() {
         repeatMode = switch repeatMode { case .off: .all; case .all: .one; case .one: .off }
         UserDefaults.standard.set(repeatMode.rawValue, forKey: "repeat")
+        ensureShuffleAhead()
         replan()
     }
 
@@ -1702,27 +1794,32 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         if repeatMode == .one, upNext.isEmpty { start(t); return }
         // End of the list with repeat off (or nothing left that opens).
         if !advance() {
+            positionTask?.cancel()
             isPlaying = false
+            // Finished cleanly: pressing Play again from 0:00 should count as a new play.
+            listenedThisSong = 0
             // The song ended: the last 20-second save was near its end, so a relaunch resumed there.
             UserDefaults.standard.set(0.0, forKey: "lastTime")
+            UserDefaults.standard.set(0.0, forKey: "listenedSeconds")
+            seekCount &+= 1
             updateNowPlaying()
             releaseSession()
         }
     }
 
-    // Only react if it's still the current player: a late callback after a skip must not skip again.
+    // Only react if it's still the current player: retaining `ref` avoids pointer-reuse ABA on a rapid skip.
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        let id = ObjectIdentifier(player)
+        nonisolated(unsafe) let ref = player
         Task { @MainActor in
-            guard let a = self.audio, ObjectIdentifier(a) == id else { return }
+            guard self.audio === ref else { return }
             self.finished()
         }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
-        let id = ObjectIdentifier(player)
+        nonisolated(unsafe) let ref = player
         Task { @MainActor in
-            guard let a = self.audio, ObjectIdentifier(a) == id else { return }
+            guard self.audio === ref else { return }
             self.next()
         }
     }
@@ -1742,17 +1839,21 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         saveQueue(flush: flush)
     }
 
-    /// Keeps the saved position close while playing, so a background kill doesn't lose hours of a long book.
+    /// Keeps the saved position and listening stats close while playing, so a background kill doesn't lose hours of a long track.
     private func startPositionSaving() {
         positionTask?.cancel()
         positionTask = Task { [weak self] in
+            var ticks = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(20))
                 guard !Task.isCancelled, let self, self.isPlaying, let t = self.current else { return }
+                ticks += 1
+                if ticks % 3 == 0 { self.logListening() }
+                let listened = self.listenedThisSong + (self.playingSince.map { max(0, Date.now.timeIntervalSince($0)) } ?? 0)
                 let d = UserDefaults.standard
                 d.set(t.url.lastPathComponent, forKey: "lastSong")
                 d.set(self.time, forKey: "lastTime")
-                d.set(self.listenedThisSong, forKey: "listenedSeconds")
+                d.set(listened, forKey: "listenedSeconds")
                 d.set(t.url.lastPathComponent, forKey: "listenedSong")
             }
         }
@@ -1823,6 +1924,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         }
         #endif
         setupRemote()
+    }
+
+    /// Called when Pulse returns to the foreground while already playing (e.g. resumed from AirPods in the background).
+    func ensureNowPlayingClaimed() {
+        if isPlaying { claimNowPlaying() }
     }
 
     /// Asks iOS to show Pulse on the Lock Screen (only works while Pulse is in front, so it's asked again on every play).
@@ -1935,7 +2041,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func recoverFromReset() {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, policy: .longFormAudio)
-        // Apple's guidance: after the audio service resets, the remote-command targets must be added again.
+        // Apple's guidance: after the audio service resets, the remote-command targets (or iOS 27 session) must be set up again.
+        #if canImport(NowPlaying)
+        if #available(iOS 27.0, *), nowPlayingBridge != nil {
+            nowPlayingBridge = NowPlayingBridge(player: self)
+        }
+        #endif
         setupRemote()
         gaplessTask?.cancel()
         preload = nil
@@ -2036,27 +2147,42 @@ final class Spectrum: @unchecked Sendable {
 
     init() { vDSP_hann_window(&window, vDSP_Length(Self.n), Int32(vDSP_HANN_NORM)) }
 
+    deinit { if let setup { vDSP_destroy_fftsetup(setup) } }
+
+    /// Releases the open audio file and PCM buffer when the badge isn't visible.
+    func reset() {
+        url = nil
+        file = nil
+        buffer = nil
+        failed = false
+        peak = nil
+    }
+
     /// Band energies in dB at that spot, without the bars' smoothing.
-    func rawDB(url u: URL, at time: TimeInterval) -> [Float]? { analyze(u, time) ? db : nil }
+    func rawDB(url u: URL, at time: TimeInterval) -> [Float]? { analyze(u, time) == .ok ? db : nil }
 
     func levels(url u: URL, at time: TimeInterval) -> [Float]? {
-        guard analyze(u, time) else { return nil }
+        switch analyze(u, time) {
+        case .failed: return nil
+        case .eof: return shown
+        case .ok: break
+        }
         let loudest = db.max() ?? -120
         let top = max(loudest, (peak ?? loudest) - 0.1)
         peak = top
-        var out = [Float](repeating: 0, count: Self.bands)
         for b in 0..<Self.bands {
             // 30 dB below the loudest band = a dot.
             let v = max(0, min(1, (db[b] - (top - 30)) / 30))
             // Rises quickly on a hit, settles a little slower: smooth like Apple's, still on the beat.
             shown[b] = v > shown[b] ? shown[b] * 0.3 + v * 0.7 : shown[b] * 0.65 + v * 0.35
-            out[b] = shown[b]
         }
-        return out
+        return shown
     }
 
+    private enum AnalyzeResult { case ok, eof, failed }
+
     /// Reads the slice at `time` and fills `db` (one value per band).
-    private func analyze(_ u: URL, _ time: TimeInterval) -> Bool {
+    private func analyze(_ u: URL, _ time: TimeInterval) -> AnalyzeResult {
         if u != url {
             url = u
             file = try? AVAudioFile(forReading: u)
@@ -2064,18 +2190,23 @@ final class Spectrum: @unchecked Sendable {
             failed = file == nil || buffer == nil
             peak = nil
         }
-        guard !failed, let file, let buffer, let setup, file.length > Int64(Self.n) else { return false }
+        guard !failed, let file, let buffer, let setup, file.length > Int64(Self.n) else { return .failed }
         let rate = file.processingFormat.sampleRate
+        guard rate > 0, time.isFinite else { return .failed }
         file.framePosition = max(0, min(AVAudioFramePosition(time * rate), file.length - AVAudioFramePosition(Self.n)))
         guard (try? file.read(into: buffer, frameCount: AVAudioFrameCount(Self.n))) != nil,
-              let ch = buffer.floatChannelData, Int(buffer.frameLength) == Self.n else { return false }
+              let ch = buffer.floatChannelData else { return .eof }
+        let readCount = Int(buffer.frameLength)
+        // VBR files can overestimate `file.length` slightly: a short read near EOF isn't a fatal format error.
+        guard readCount > 0 else { return .eof }
 
-        // Mono mix, then the window that keeps the bands clean.
+        // Mono mix (zero-padded if VBR EOF returned fewer than N frames), then Hann window.
         let chans = Int(buffer.format.channelCount), len = vDSP_Length(Self.n), half = vDSP_Length(Self.n / 2)
+        let readLen = vDSP_Length(min(readCount, Self.n))
         mono.withUnsafeMutableBufferPointer { m in
             let p = m.baseAddress!
             vDSP_vclr(p, 1, len)
-            for c in 0..<chans { vDSP_vadd(p, 1, ch[c], 1, p, 1, len) }
+            for c in 0..<chans { vDSP_vadd(p, 1, ch[c], 1, p, 1, readLen) }
             vDSP_vmul(p, 1, window, 1, p, 1, len)
         }
 
@@ -2104,6 +2235,6 @@ final class Spectrum: @unchecked Sendable {
             // The band's whole energy (not per bin): octave bands then come out about even for normal music.
             db[b] = 10 * log10(sum + 1e-12)
         }
-        return true
+        return .ok
     }
 }
