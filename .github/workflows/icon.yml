@@ -10,5 +10,5 @@ jobs:
           T="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
           for v in Sources v2; do for r in Default Dark; do
             "$T" $v/AppIcon.icon --export-image --output-file $v-$r.png --platform iOS --rendition $r --width 512 --height 512 --scale 1 || echo "FAILED $v $r"
-            echo "PNG $v-$r $(base64 -i $v-$r.png | tr -d '\n')"
+            base64 -i $v-$r.png | tr -d '\n' | fold -w 3000 | sed "s/^/PNG $v-$r /"; echo
           done; done
