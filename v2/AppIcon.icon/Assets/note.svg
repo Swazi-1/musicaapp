@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
-  <!-- An eighth note: the head, then the stem and flag, as filled shapes so the glass reads cleanly. The colors for light
-       and dark come from icon.json. -->
-  <ellipse fill="#FFFFFF" cx="424" cy="704" rx="136" ry="106" transform="rotate(-18 424 704)"/>
-  <path fill="#FFFFFF" d="M482 258a37 37 0 0 1 74 0C566 372 742 402 742 566C742 612 730 650 712 684C706 562 640 506 556 480V700H482z"/>
-</svg>
