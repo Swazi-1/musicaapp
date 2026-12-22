@@ -1,7 +1,108 @@
-Pulse 4.0.6 (build 50): no Wrapped button
+Pulse 4.0.11 (build 55): easier to read
 
-- The "Your Wrapped" banner at the top of Listening Stats is gone. Wrapped now only shows by itself on the 1st
-  (last month's, once, if you listened), with the 10:00 notification.
+- The orange cards (Your Listening, Listening Stats, Storage) and song placeholders now fade from Claude Code's orange to a
+  deeper one, and their small text is brighter. White text was hard to read on them.
+- Small orange text (like the crossfade seconds) is a little darker in Light Mode.
+- Last 7 Days: the other days' bars are stronger. Top Artists: long names shrink a bit before they're cut off.
 
-Files: Stats.swift (banner removed), MonthlyWrapped.swift (comment), README.
-Version: 4.0.5 (49) → 4.0.6 (50).
+Files: App.swift, Settings.swift, Stats.swift, project.yml.
+Version: 4.0.10 (54) -> 4.0.11 (55). Everything from 4.0.7 to 4.0.10 is included:
+
+----------------------------------------
+
+Pulse 4.0.10 (build 54): one color
+
+- Removed Accent Color from Settings > Look and Feel.
+- The whole app now uses Claude Code's orange (#D77757): buttons, highlights, cards, charts, tiles and songs without a cover.
+  A color you picked before is ignored.
+
+Files: App.swift, Settings.swift, AccentColor.colorset, project.yml, README.
+Version: 4.0.9 (53) -> 4.0.10 (54). Everything from 4.0.9, 4.0.8 and 4.0.7 is included:
+
+----------------------------------------
+
+Pulse 4.0.9 (build 53): new Listening Stats screen
+
+LISTENING STATS
+- Removed the big Top Artist picture and the Highlights section.
+- The top card shows your lifetime listening with plays, songs and artists along the bottom (three separate tiles before).
+- Last 7 Days has its own card with bigger bars. Tap a day to see its time, tap it again for the daily average.
+- Top Artists is a row of round covers with their rank. Top Songs, Achievements and Reset work as before.
+
+WRAPPED
+- Highlights only show here now: days with music, longest streak, best day and favorites (favorites are new on this page).
+
+Files: Stats.swift, Wrapped.swift, project.yml, README.
+Version: 4.0.8 (52) -> 4.0.9 (53). Everything from 4.0.8 and 4.0.7 is included:
+
+----------------------------------------
+
+Pulse 4.0.8 (build 52): uses less battery, looks and feels the same
+
+SCREEN OFF
+- Saving your spot: one small value every 30 seconds instead of four every 20. Stats are saved on every pause and song
+  change as before, and every 5 minutes in between instead of every minute (only matters for long tracks).
+- Queue: a song change saves only the new place in the list. Before, it wrote the whole shuffle order again every time.
+- Gapless and crossfade: the early timer checks may run a bit late, so iOS can join them with other work. The last ones
+  stay exact, so songs still change on time.
+
+SCREEN ON
+- Living Background: 12 frames per second instead of 20, and it stops while Control Center or a call is on top.
+- Playing bars: drawn as one shape instead of 7 separate views, and the song file is read straight on instead of jumping
+  12 times a second.
+- Lyrics dots: 30 frames per second instead of 60.
+- Opening the app: the library is only sorted again when songs were added or removed.
+
+Also: a play can no longer get lost or counted twice if iOS closes the app mid-song.
+
+Files: Player.swift, App.swift, Lyrics.swift, project.yml.
+Version: 4.0.7 (51) -> 4.0.8 (52). Everything from 4.0.7 is included:
+
+----------------------------------------
+
+Pulse 4.0.7 (build 51): 34 bug fixes
+
+LOCK SCREEN
+- Covers that stayed blank on the Lock Screen (like "One Up") are now sent as a normal JPEG. Before, iOS 27 got the
+  cover in its original image format and showed nothing if it didn't support it. If a cover still fails, the
+  placeholder shows instead of an empty box.
+
+YOUR DATA
+- Queue and shuffle order: the song list moved out of Caches (iOS can empty it), and the queue is only saved once the
+  old one is back. The app says "Loading songs" instead of "No music yet" while it reads the folder.
+- Listening stats: a backup copy is kept, and an unreadable file is never overwritten.
+- AirDrop: a song that launches the app can't be deleted by the startup cleanup while it's being added.
+
+LYRICS
+- Songs without tags: "01 - Artist - Title.mp3" is read properly, and title and artist must match, not only the length.
+  Lyrics saved for songs without an artist, and saved "no lyrics", are checked once more the next time the song plays.
+- A failed request no longer counts as "no lyrics" for 7 days, and a wrong-length instrumental no longer blocks lyrics.
+- Offline: playing the same song again asks again.
+- Choose Lyrics: new "Automatic" row to undo your pick, a Try Again button, and no duplicate versions.
+- Lyrics you picked stay when you import a re-tagged version of the song.
+- Paused lyrics stay where you scrolled. No more dots after the last line. [mm:ss:xx] times are read correctly.
+
+SEARCH
+- Artist and title work together ("eminem lose"). Apostrophes no longer matter (don't, don’t, dont).
+
+PLAYING
+- Headphones removed during a call: the music stays paused instead of playing out loud.
+- An alarm during a call no longer stops the music from coming back.
+- Crossfade: if the next song won't start, the current one plays on to its end.
+- Repeat One: tapping the song in Up Next keeps your place in the list.
+- Always Shuffle: shuffle stays off after a relaunch if you turned it off in the queue.
+- Songs added while playing join Up Next in every sort order.
+- Plays: restarting with the back button and short songs with crossfade count.
+
+SCREENS
+- Closing a menu by tapping lyrics, the progress bar or Wrapped no longer jumps the song or turns the page.
+- The progress bar doesn't jump the next song if the song changes while you drag.
+- Import: "Adding 3 of 20" under the title, and the message says the real reason (format, storage or iCloud).
+  It also shows over the full player.
+- The star only bounces when you tap it. The Storage bar is visible. Top Artist no longer says "0 songs".
+
+WRAPPED
+- Tapping the notification opens that month's Wrapped on any day. "Tap to continue" works where the text is.
+
+Files: Player, App, Lyrics, MonthlyWrapped, Wrapped, NowPlayingBridge, Settings, Stats (.swift), project.yml, README.
+Version: 4.0.6 (50) -> 4.0.7 (51).

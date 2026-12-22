@@ -29,9 +29,10 @@ final class NowPlayingBridge: MediaSessionRepresentable {
             duration: player.duration > 0 ? MediaDuration.finite(player.duration) : nil,
             // `Artwork` alone is Pulse's cover cache; the framework's type is spelled out.
             artwork: NowPlaying.Artwork(id: "\(url.lastPathComponent)#\(player.artworkVersion)") { _ in
-                let img = await Artwork.load(url, px: 1000) ?? Artwork.placeholder
-                guard let cg = img.cgImage ?? Artwork.placeholder.cgImage else { throw CancellationError() }
-                return try ArtworkRepresentation(cgImage: cg)
+                // A cover iOS refuses must not leave the Lock Screen blank: the small copy or the placeholder steps in.
+                if let img = await Artwork.load(url, px: 1000) ?? Artwork.anySmall(url),
+                   let cover = try? ArtworkRepresentation(data: Artwork.systemJPEG(img)) { return cover }
+                return try ArtworkRepresentation(data: Artwork.systemJPEG(Artwork.placeholder))
             }
         )
     }

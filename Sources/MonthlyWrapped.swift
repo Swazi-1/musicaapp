@@ -1,9 +1,10 @@
 import Foundation
+import Observation
 import UserNotifications
 
 /// Like Spotify's monthly recap: on the 1st, the first time Pulse opens it shows last month's Wrapped by itself
 /// (once, only if you listened that month). Opened first on a later day, it doesn't show.
-/// A notification on the 1st at 10:00 says it's ready.
+/// A notification on the 1st at 10:00 says it's ready; tapping it opens that recap on any day.
 @MainActor enum MonthlyWrapped {
     private static let seenKey = "monthlyWrappedSeen"
     private static let askedKey = "monthlyWrappedAsked"
@@ -18,9 +19,15 @@ import UserNotifications
         schedule(stats)
         // First launch with this feature: nothing to catch up on.
         guard let last, last != now, Calendar.current.component(.day, from: .now) == 1,
-              let prev = Calendar.current.date(byAdding: .month, value: -1, to: .now) else { return nil }
+              let p = month(before: .now), (stats.months[p.id]?.seconds ?? 0) >= 60 else { return nil }
+        return p
+    }
+
+    /// The month before the one `d` is in.
+    static func month(before d: Date) -> WrapPeriod? {
+        guard let prev = Calendar.current.date(byAdding: .month, value: -1, to: d) else { return nil }
         let c = Calendar.current.dateComponents([.year, .month], from: prev)
-        guard let y = c.year, let m = c.month, (stats.months[ListenStats.monthKey(prev)]?.seconds ?? 0) >= 60 else { return nil }
+        guard let y = c.year, let m = c.month else { return nil }
         return .month(y, m)
     }
 
@@ -58,5 +65,22 @@ import UserNotifications
                                                trigger: UNCalendarNotificationTrigger(dateMatching: when, repeats: false))
             try? await center.add(request)
         }
+    }
+}
+
+/// Hears taps on the notification and says which month to open (RootView shows it).
+@MainActor @Observable
+final class WrappedTap: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = WrappedTap()
+    var period: WrapPeriod?
+
+    /// Must run before launch is over, or the tap that opened the app is missed.
+    func listen() { UNUserNotificationCenter.current().delegate = self }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler done: @escaping () -> Void) {
+        let sent = response.notification.date
+        Task { @MainActor in self.period = MonthlyWrapped.month(before: sent) }
+        done()
     }
 }

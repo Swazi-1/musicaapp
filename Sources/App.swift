@@ -6,51 +6,25 @@ import SwiftUI
 import UIKit.UIGestureRecognizerSubclass
 import UniformTypeIdentifiers
 
-/// The app's accent, picked in Settings → Look and Feel. Observable, so every view using `Color.pulse` or the
-/// icon gradient redraws the moment it changes (no restart, no closed sheets).
-enum Accent: String, CaseIterable, Identifiable {
-    case pink, orange, green, blue, purple, mono
-    var id: Self { self }
-    var name: String { self == .mono ? "Graphite" : rawValue.capitalized }
-
-    /// Top and bottom of its gradient; the accent itself is the middle.
-    var gradient: (Color, Color) {
-        func c(_ r: Double, _ g: Double, _ b: Double) -> Color { Color(red: r / 255, green: g / 255, blue: b / 255) }
-        return switch self {
-        case .pink: (c(255, 94, 138), c(224, 36, 94))
-        case .orange: (c(255, 176, 32), c(255, 106, 0))
-        case .green: (c(52, 211, 120), c(20, 158, 90))
-        case .blue: (c(64, 156, 255), c(10, 96, 223))
-        case .purple: (c(196, 110, 255), c(124, 58, 237))
-        case .mono: (c(99, 99, 102), c(44, 44, 46))
-        }
-    }
-
-    var color: Color {
-        guard self == .mono else { return gradient.0.mix(with: gradient.1, by: 0.5) }
-        // Graphite: near-black in Light Mode, white in Dark Mode.
-        return Color(UIColor { $0.userInterfaceStyle == .dark ? .white : UIColor(red: 28 / 255, green: 28 / 255, blue: 30 / 255, alpha: 1) })
-    }
-}
-
-@Observable final class Theme {
-    nonisolated(unsafe) static let shared = Theme()
-    var accent = Accent(rawValue: UserDefaults.standard.string(forKey: "accent") ?? "") ?? .pink {
-        didSet { UserDefaults.standard.set(accent.rawValue, forKey: "accent") }
-    }
-}
-
 extension Color {
-    /// The picked accent (buttons, highlights, the + button).
-    static var pulse: Color { Theme.shared.accent.color }
-    /// The accent's gradient, for songs without a cover, charts, cards and tiles (white symbols read on all of them).
-    static var iconTop: Color { Theme.shared.accent.gradient.0 }
-    static var iconBottom: Color { Theme.shared.accent.gradient.1 }
+    /// The app's one accent, Claude Code's orange #D77757 (buttons, highlights, the + button).
+    static let pulse = Color(red: 215 / 255, green: 119 / 255, blue: 87 / 255)
+    /// The same orange for small text: a little darker in Light Mode, where it's hard to read on white.
+    static let pulseText = Color(UIColor {
+        $0.userInterfaceStyle == .dark ? UIColor(red: 215 / 255, green: 119 / 255, blue: 87 / 255, alpha: 1)
+            : UIColor(red: 176 / 255, green: 78 / 255, blue: 44 / 255, alpha: 1)
+    })
+    /// Its gradient, the orange down to a deeper one, for songs without a cover, cards and tiles: white text reads on it.
+    static let iconTop = pulse
+    static let iconBottom = Color(red: 172 / 255, green: 74 / 255, blue: 40 / 255)
 }
 
 @main
 struct MusicPlayerApp: App {
     @State private var player = Player()
+
+    init() { WrappedTap.shared.listen() }
+
     var body: some Scene {
         WindowGroup { RootView().environment(player) }
     }
@@ -116,12 +90,16 @@ struct RootView: View {
                 showMonthlyWrapped()
             }
             .modifier(DeleteConfirm(active: !showNow))
-            // Files an import had to skip, so nothing disappears without a word.
-            .alert("Not Everything Was Added", isPresented: Binding(get: { player.importNotice != nil },
-                                                                   set: { if !$0 { player.importNotice = nil } })) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(player.importNotice ?? "")
+            .modifier(ImportAlert(active: !showNow))
+            // The Wrapped notification was tapped: that month's recap opens on any day, after whatever is open has closed.
+            .onChange(of: WrappedTap.shared.period, initial: true) { _, p in
+                guard let p else { return }
+                showNow = false
+                Task {
+                    try? await Task.sleep(for: .milliseconds(600))
+                    WrappedTap.shared.period = nil
+                    monthlyWrapped = p
+                }
             }
             // "Open with" from Files, AirDrop or the share sheet.
             .onOpenURL { url in Task { await player.importFiles([url]) } }
@@ -269,7 +247,7 @@ struct LibraryView: View {
 
 
     private var emptyKind: EmptyKind {
-        if player.tracks.isEmpty { return .library }
+        if player.tracks.isEmpty { return player.libraryLoading || player.importProgress != nil ? .loading : .library }
         return query.trimmingCharacters(in: .whitespaces).isEmpty ? .favorites : .search
     }
 
@@ -288,7 +266,9 @@ struct LibraryView: View {
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 1) {
                         Text("Songs").font(.subheadline.weight(.semibold))
-                        if !found.list.isEmpty {
+                        if let p = player.importProgress {
+                            Text(p.text).font(.caption2).foregroundStyle(.secondary).contentTransition(.numericText())
+                        } else if !found.list.isEmpty {
                             Text(found.list.count == 1 ? "1 song" : "\(found.list.count) songs")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
@@ -329,12 +309,15 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showSettings) { SettingsView() }
             .sheet(item: Binding(get: { player.infoTrack }, set: { player.infoTrack = $0 })) { SongStatsView(track: $0) }
+            .onChange(of: WrappedTap.shared.period) { _, p in
+                if p != nil { showSettings = false; player.infoTrack = nil }
+            }
             .onChange(of: favoritesOnly) { Haptic.select() }
             .onChange(of: sort) { Haptic.select() }
     }
 }
 
-enum EmptyKind { case library, favorites, search }
+enum EmptyKind { case loading, library, favorites, search }
 
 /// The search field at the top of the song list. A list row (not the bar's search), so it scrolls with the songs;
 /// Cancel appears while typing, like Apple Music.
@@ -432,11 +415,15 @@ final class SearchCache {
                                 uniquingKeysWith: { a, _ in a })
         }
         let fq = q.searchFolded
-        func has(_ s: String) -> Bool { s.range(of: fq, options: .literal) != nil }
-        let byName = list.filter { t in
+        let words = fq.split(separator: " ").map(String.init)
+        // Songs with the exact phrase first, then those with every word in the title or artist ("eminem lose").
+        var phrase: [Track] = [], spread: [Track] = []
+        for t in list where !words.isEmpty {
             let f = folded[t.url] ?? (t.title.searchFolded, t.artist.searchFolded)
-            return has(f.title) || has(f.artist)
+            func has(_ s: String) -> Bool { f.title.range(of: s, options: .literal) != nil || f.artist.range(of: s, options: .literal) != nil }
+            if has(fq) { phrase.append(t) } else if words.count > 1, words.allSatisfy(has) { spread.append(t) }
         }
+        let byName = phrase + spread
         // Then songs with that line in their lyrics (3+ letters, so a single letter doesn't match everything).
         var lines: [URL: String] = [:]
         if q.count >= 3 {
@@ -544,6 +531,8 @@ struct SongList: View {
 
     @ViewBuilder private var emptyView: some View {
         switch empty {
+        case .loading:
+            ProgressView(player.importProgress?.text ?? "Loading songs…")
         case .library:
             ContentUnavailableView("No music yet", systemImage: "music.note",
                                    description: Text("Tap + to add songs from Files, or AirDrop them and pick “Open with”."))
@@ -608,6 +597,21 @@ struct DeleteConfirm: ViewModifier {
             Button("Delete Song", role: .destructive) { player.delete(t); Haptic.warning() }
         } message: { t in
             Text("“\(t.title)” will be removed from this iPhone.")
+        }
+    }
+}
+
+/// Files an import had to skip, so nothing disappears without a word. Shown by whichever screen is in front.
+struct ImportAlert: ViewModifier {
+    @Environment(Player.self) private var player
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content.alert("Not Everything Was Added", isPresented: Binding(get: { active && player.importNotice != nil },
+                                                                       set: { if !$0 { player.importNotice = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(player.importNotice ?? "")
         }
     }
 }
@@ -681,21 +685,43 @@ struct PlayingBadge: View {
             // Bars follow the song's actual loudness, ~12 times a second, only while playing and visible.
             TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !player.isPlaying || covered)) { _ in
                 let lv = player.meter()
-                // The lock screen's wave: 7 thin bars, bass on the left to treble on the right, growing up and down
-                // from the center. A band with nothing in it is a dot (paused: all dots).
-                HStack(spacing: 1.75) {
-                    ForEach(0..<7, id: \.self) { i in
-                        Capsule().frame(width: 2, height: 2 + 15 * CGFloat(lv[i]))
-                    }
-                }
-                .foregroundStyle(.white.opacity(0.92))
-                .frame(height: 18)
-                .animation(.smooth(duration: 0.18), value: lv)
+                WaveShape(lv)
+                    .fill(.white.opacity(0.92))
+                    .frame(width: 25, height: 18)
+                    .animation(.smooth(duration: 0.18), value: lv)
             }
         }
         .clipShape(.rect(cornerRadius: 5))
         .onDisappear { player.stopMeter() }
         .onChange(of: covered) { _, now in if now { player.stopMeter() } }
+    }
+}
+
+/// The lock screen's wave: 7 thin bars, bass on the left to treble on the right, growing up and down from the center.
+/// A band with nothing in it is a dot (paused: all dots). One shape, so each frame redraws one small path instead of
+/// laying out 7 views in the list.
+private struct WaveShape: Shape {
+    struct Levels: VectorArithmetic {
+        var v = SIMD8<Double>()
+        static var zero: Levels { Levels() }
+        static func + (a: Levels, b: Levels) -> Levels { Levels(v: a.v + b.v) }
+        static func - (a: Levels, b: Levels) -> Levels { Levels(v: a.v - b.v) }
+        mutating func scale(by k: Double) { v *= k }
+        var magnitudeSquared: Double { (v * v).sum() }
+    }
+
+    var animatableData = Levels()
+
+    init(_ levels: [Float]) { for i in 0..<min(7, levels.count) { animatableData.v[i] = Double(levels[i]) } }
+
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        for i in 0..<7 {
+            let h = max(2, 2 + 15 * animatableData.v[i])
+            p.addRoundedRect(in: CGRect(x: r.midX - 12.25 + 3.75 * Double(i), y: r.midY - h / 2, width: 2, height: h),
+                             cornerSize: CGSize(width: 1, height: 1))
+        }
+        return p
     }
 }
 
@@ -831,6 +857,8 @@ struct NowPlayingView: View {
     /// The cover's sideways slide while you swipe it to skip.
     @State private var coverShift: CGFloat = 0
     @State private var skipping = false
+    /// Counts taps on the star: it bounces for those, not when the next song happens to be a favorite.
+    @State private var starTaps = 0
     /// A drag picks its direction once: sideways skips (on the cover area), down closes.
     @State private var dragAxis: Axis?
     @GestureState private var dragging = false
@@ -914,6 +942,7 @@ struct NowPlayingView: View {
         .sheet(item: $choosingLyrics) { LyricsChooser(track: $0) }
         .background(StatusBarOwner())
         .modifier(DeleteConfirm(active: true))
+        .modifier(ImportAlert(active: true))
         .onAppear { drag = 0; closing = false }
         .onChange(of: player.current) { _, now in
             if now == nil { isPresented = false }
@@ -1024,7 +1053,7 @@ struct NowPlayingView: View {
             .matchedGeometryEffect(id: big ? "bigArt" : "smallArt", in: ns, isSource: false)
             .offset(x: coverShift)
             .animation(.spring(response: 0.45, dampingFraction: 0.72), value: player.isPlaying)
-            .onTapGesture { if !big { setPane(pane) } }
+            .onTapGesture { if !big, !MenuGuard.swallowTap() { setPane(pane) } }
     }
 
     private func titleRow(small: Bool) -> some View {
@@ -1047,9 +1076,10 @@ struct NowPlayingView: View {
                 Button(fav ? "Unfavorite" : "Favorite", systemImage: fav ? "star.fill" : "star") {
                     if MenuGuard.swallowTap() { return }
                     if fav { Haptic.tap() } else { Haptic.success() }
+                    starTaps += 1
                     player.toggleFavorite(t)
                 }
-                .symbolEffect(.bounce, value: fav)
+                .symbolEffect(.bounce, value: starTaps)
                 // A very soft glow, only while it's a favorite.
                 .shadow(color: .white.opacity(fav ? 0.55 : 0), radius: 3)
                 .animation(.easeInOut(duration: 0.25), value: fav)
@@ -1121,10 +1151,12 @@ struct NowPlayingView: View {
 /// where it stopped, and a new song fades over to its own colors.
 struct LivingBackground: View {
     @Environment(Player.self) private var player
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        // A slow drift (under a point per frame): 20 fps looks the same as 30 and costs a third less, like Wrapped's.
-        TimelineView(.animation(minimumInterval: 1.0 / 20, paused: !player.isPlaying)) { _ in
+        // A slow drift of soft colors (about a point per frame): 12 fps looks the same as 20. Each frame also redraws the
+        // blurs and shadows on top of it, so this is the full player's biggest battery saver.
+        TimelineView(.animation(minimumInterval: 1.0 / 12, paused: !player.isPlaying || phase != .active)) { _ in
             MeshGradient(width: 3, height: 3, points: Self.points(player.time), colors: player.palette, smoothsColors: true)
         }
         .animation(.easeInOut(duration: 0.9), value: player.palette)
@@ -1639,10 +1671,14 @@ struct SliderBar: View {
     var glide = false
     let onChange: (Double) -> Void
     var onEnd: (Double) -> Void = { _ in }
+    /// Instead of `onEnd` when the touch only closed a menu.
+    var onCancel: (() -> Void)?
     @State private var start: Double?
     @State private var live: Double?
     /// Goes false even when the drag is cancelled (sheet swipe, a call), which onEnded doesn't report.
     @GestureState private var touching = false
+    /// This touch closed a ⋯ menu: it must not move the bar.
+    @State private var ignoring = false
 
     var body: some View {
         GeometryReader { g in
@@ -1666,6 +1702,8 @@ struct SliderBar: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .updating($touching) { _, s, _ in s = true }
                 .onChanged { v in
+                    if !ignoring, MenuGuard.swallowTap() { ignoring = true }
+                    guard !ignoring else { return }
                     let s = start ?? (relative ? value : v.startLocation.x / w)
                     start = s
                     let n = min(max(s + v.translation.width / w, 0), 1)
@@ -1690,9 +1728,12 @@ struct SliderBar: View {
 
     /// Safe to run twice (onEnded and the cancel check), so onEnd fires once.
     private func finish() {
-        if let live { onEnd(live) }
+        if let live {
+            if let onCancel, ignoring || MenuGuard.swallowTap() { onCancel() } else { onEnd(live) }
+        }
         start = nil
         live = nil
+        ignoring = false
     }
 }
 
@@ -1700,6 +1741,8 @@ struct SliderBar: View {
 struct ScrubBar: View {
     @Environment(Player.self) private var player
     @State private var scrub: Double?
+    /// The song being scrubbed: if it ends under your finger, letting go doesn't jump the next one.
+    @State private var scrubbed: URL?
 
     var body: some View {
         // Redraw after a seek even while paused (the timeline is stopped then).
@@ -1708,7 +1751,13 @@ struct ScrubBar: View {
             let dur = max(player.duration, 0.01)
             let frac = min(max(scrub ?? player.time / dur, 0), 1)
             VStack(spacing: 4) {
-                SliderBar(value: frac, label: "Position", onChange: { scrub = $0 }, onEnd: { player.seek($0 * dur); scrub = nil })
+                SliderBar(value: frac, label: "Position") { v in
+                    if scrub == nil { scrubbed = player.current?.url }
+                    scrub = v
+                } onEnd: { v in
+                    if scrubbed == player.current?.url { player.seek(v * dur) }
+                    scrub = nil
+                } onCancel: { scrub = nil }
                 HStack {
                     Text(fmt(frac * dur))
                     Spacer()
@@ -1890,7 +1939,7 @@ struct SongStatsView: View {
                         Text(track.title).font(.title3.bold()).multilineTextAlignment(.center)
                         if !track.artist.isEmpty { Text(track.artist).foregroundStyle(.secondary) }
                         if player.isFavorite(track) {
-                            Label("Favorite", systemImage: "star.fill").font(.caption.weight(.semibold)).foregroundStyle(Color.pulse)
+                            Label("Favorite", systemImage: "star.fill").font(.caption.weight(.semibold)).foregroundStyle(Color.pulseText)
                         }
                     }
                     .frame(maxWidth: .infinity)

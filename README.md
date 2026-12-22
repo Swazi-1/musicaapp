@@ -5,7 +5,7 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
 
 ## Features
 
-- **Library:** one Songs screen with search (title, artist, or a line from the lyrics once indexed in Settings → Search → Lyrics Search), sort (title, artist, recently added), a favorites filter and Play / Shuffle buttons. Swipe a song right to add it to the queue. Playback follows the list you're looking at
+- **Library:** one Songs screen with search (title, artist or both, or a line from the lyrics once indexed in Settings → Search → Lyrics Search), sort (title, artist, recently added), a favorites filter and Play / Shuffle buttons. Swipe a song right to add it to the queue. Playback follows the list you're looking at
 - **Adding music:** **+** opens Files, and "Open with Pulse" works from AirDrop or Files. Songs are copied in at their original quality, untouched
 - **Private storage:** songs live in a folder inside the app (Library/Application Support/Music) that the Files app doesn't show
 - **Mini player:** a floating glass pill. Swipe left/right to skip, up to open the player
@@ -16,15 +16,15 @@ It needs no Mac to build: GitHub Actions makes the app, and you sideload it with
   - background color from the cover, a living background, or plain
   - scrub bar, volume bar, Lyrics, AirPlay with the speaker's name, and Queue
   - ⋯ menu with Share and Delete
-- **Lyrics:** timed lyrics that light up line by line (from the song's tags or LRCLIB), plain lyrics otherwise. Saved so they work offline
+- **Lyrics:** timed lyrics that light up line by line (from the song's tags or LRCLIB), plain lyrics otherwise. Saved so they work offline. ⋯ → Choose Lyrics picks another version, or goes back to Automatic
 - **Up Next queue:** inside the player, with shuffle and repeat. Drag the ≡ handles to reorder what's coming up
 - **Playing bars** on the current song's cover, driven by a live FFT of the song
 - **Gapless playback and crossfade (0–12 s):** the next song is loaded ahead and starts on the exact end of the current one, or blends in
 - **Song Stats** in every song's ⋯ menu: plays, time, rank, first and last played, file details
-- **Listening Stats:** lifetime listening time, the last 7 days, top artists and songs, streaks, best day and achievements
-- **Monthly Wrapped:** like Spotify, on the 1st Pulse shows last month's Wrapped by itself (once, only if you listened), and a notification on the 1st at 10:00 says it's ready
-- **Wrapped:** a story-style recap of the month, shown by itself on the 1st: minutes, top artist, top songs, habits and your listening type, with a shareable summary card
-- **Settings:** accent color, player color, Always Shuffle, Haptics, Crossfade, favorites and most played and storage breakdown
+- **Listening Stats:** lifetime listening time, the last 7 days (tap a day for its time), top artists and songs, and achievements
+- **Monthly Wrapped:** like Spotify, on the 1st Pulse shows last month's Wrapped by itself (once, only if you listened), and a notification on the 1st at 10:00 says it's ready. Tapping it opens the recap on any day
+- **Wrapped:** a story-style recap of the month, shown by itself on the 1st: minutes, top artist, top songs, highlights (days with music, longest streak, best day, favorites) and your listening type, with a shareable summary card
+- **Settings:** player color, Always Shuffle, Haptics, Crossfade, favorites and most played and storage breakdown
 - **Backup:** songs, lyrics, stats and favorites are in the iPhone's own iCloud backup automatically
 - **Instant launch:** the song list and small covers are saved, so the app opens with everything already there
 - Remembers the last song and where you were in it

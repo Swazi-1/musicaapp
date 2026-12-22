@@ -84,15 +84,31 @@ struct ListenStats: Codable, Sendable {
     /// there slowed launch and every pause/skip. Older versions kept it in UserDefaults: read once, moved on next save.
     static let file = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("stats.json", isDirectory: false)
+    /// The last good copy, renewed once per launch, for when stats.json is damaged.
+    static let backup = file.deletingPathExtension().appendingPathExtension("backup.json")
+    /// stats.json exists but can't be read right now: saving would replace the real numbers with a near-empty file.
+    nonisolated(unsafe) private static var blocked = false
 
     static func load() -> ListenStats {
-        guard let d = (try? Data(contentsOf: file)) ?? UserDefaults.standard.data(forKey: "stats"),
-              let s = try? JSONDecoder().decode(ListenStats.self, from: d) else { return ListenStats() }
-        return s
+        func decode(_ d: Data?) -> ListenStats? { d.flatMap { try? JSONDecoder().decode(ListenStats.self, from: $0) } }
+        let main = try? Data(contentsOf: file)
+        if let main, let s = decode(main) {
+            DispatchQueue.global(qos: .utility).async { try? main.write(to: backup, options: .atomic) }
+            return s
+        }
+        if let s = decode(try? Data(contentsOf: backup)) ?? decode(UserDefaults.standard.data(forKey: "stats")) { return s }
+        blocked = main == nil && FileManager.default.fileExists(atPath: file.path)
+        return ListenStats()
+    }
+
+    /// Reset Listening Stats: the old copy goes too, so it can't come back.
+    static func forgetSaved() {
+        blocked = false
+        try? FileManager.default.removeItem(at: backup)
     }
 
     func save() {
-        guard let d = try? JSONEncoder().encode(self) else { return }
+        guard !Self.blocked, let d = try? JSONEncoder().encode(self) else { return }
         try? FileManager.default.createDirectory(at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if (try? d.write(to: Self.file, options: .atomic)) != nil { UserDefaults.standard.removeObject(forKey: "stats") }
     }
@@ -404,6 +420,18 @@ enum Artwork {
         }
     }()
 
+    /// The cover as a plain 8-bit sRGB JPEG for iOS 27's Lock Screen. Gray, CMYK, 16-bit or see-through covers show fine
+    /// in the app, but iOS refuses a picture in a format it doesn't support and leaves the cover blank.
+    static func systemJPEG(_ img: UIImage) -> Data {
+        let f = UIGraphicsImageRendererFormat()
+        f.scale = 1
+        f.opaque = true
+        f.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: img.size, format: f).jpegData(withCompressionQuality: 0.9) { _ in
+            img.draw(in: CGRect(origin: .zero, size: img.size))
+        }
+    }
+
     /// Built outside the main actor with a @Sendable handler: MediaPlayer calls it on a background
     /// thread, and a main-actor closure here traps at runtime.
     static func nowPlaying(_ img: UIImage) -> MPMediaItemArtwork {
@@ -421,25 +449,49 @@ struct StorageBreakdown: Sendable {
     var total: Int64 { songs + artwork + lyrics + data }
 }
 
+/// How far an import is, shown under the library's title.
+struct ImportProgress {
+    var done = 0
+    let total: Int
+    var text: String { total == 1 ? "Adding song…" : "Adding \(min(done + 1, total)) of \(total)…" }
+}
+
+/// A file an import had to leave out, and why (the raw value is what the alert says).
+struct SkippedFile: Sendable {
+    enum Reason: String, Sendable {
+        case format = "Pulse plays MP3, AAC (M4A, M4B), WAV, AIFF, FLAC and CAF files that aren't damaged or copy-protected."
+        case space = "Your iPhone is out of storage."
+        case unreadable = "The file couldn't be read. If it's in iCloud, check your connection and try again."
+    }
+    let name: String
+    let reason: Reason
+
+    init(_ name: String, _ reason: Reason) { self.name = name; self.reason = reason }
+    init(_ name: String, error: any Error) {
+        self.init(name, (error as? CocoaError)?.code == .fileWriteOutOfSpace ? .space : .unreadable)
+    }
+}
+
 @MainActor @Observable
 final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var tracks: [Track] = []
     private(set) var current: Track?
     private(set) var isPlaying = false {
-        didSet { if isPlaying, !oldValue { claimNowPlaying() } }
+        didSet { if isPlaying, !oldValue { resumeAfterInterruption = false; claimNowPlaying() } }
     }
     /// iOS 27: the Now Playing framework runs the Lock Screen (with a Favorite control). Kept as AnyObject so this
     /// file still builds without iOS 27 types; nil = the classic MPNowPlayingInfoCenter code below is in charge.
     @ObservationIgnored private var nowPlayingBridge: AnyObject?
     /// Set through `show(_:)`, which also sets the colors made from it.
     private(set) var art: UIImage?
-    /// Bumped when the playing song's cover is replaced so iOS 27 NowPlaying refreshes its cached cover.
-    private(set) var artworkVersion = 0
+    /// Part of the cover's id for iOS 27, which caches covers by id. New at every launch and bumped when the playing song's
+    /// cover is replaced, so an old or failed cover never sticks.
+    private(set) var artworkVersion = Int(Date.now.timeIntervalSince1970)
     /// Nine colors from the cover, row by row (top left first), for the moving background in the full player.
     private(set) var palette = Artwork.defaultPalette
     private(set) var background = Artwork.defaultBackground
     private(set) var favorites = Set(UserDefaults.standard.stringArray(forKey: "favorites") ?? [])
-    private(set) var shuffle = UserDefaults.standard.bool(forKey: "shuffle") || UserDefaults.standard.bool(forKey: "alwaysShuffle")
+    private(set) var shuffle = UserDefaults.standard.bool(forKey: "shuffle")
     /// The playing song's lyrics: timed (LRCLIB) or plain (the file's own tags, or LRCLIB's plain text).
     private(set) var lyrics: Lyrics?
     /// Still looking: the saved copy, the file's tags, then LRCLIB.
@@ -447,6 +499,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var lyricsTask: Task<Void, Never>?
     /// File name the lyrics belong to, so repeat-one doesn't load them again.
     @ObservationIgnored private var lyricsFor: String?
+    /// LRCLIB couldn't be asked (offline): the next start of this song asks again.
+    @ObservationIgnored private var lyricsRetry = false
     private(set) var repeatMode = RepeatMode(rawValue: UserDefaults.standard.string(forKey: "repeat") ?? "") ?? .off
     /// Songs added with Play Next / Add to Queue. They play before the rest of the list.
     private(set) var upNext: [Track] = []
@@ -457,6 +511,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var stats = ListenStats.load()
     /// Set after an import that skipped files (a format Pulse can't play, a failed copy); the library shows it once.
     var importNotice: String?
+    private(set) var importProgress: ImportProgress?
+    /// No saved song list yet: the folder is still being read, so an empty library isn't really empty.
+    private(set) var libraryLoading = true
 
     /// The shuffled play order (only used while shuffle is on).
     private var shuffled: [Track] = []
@@ -465,7 +522,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private var context: [Track]?
     /// Where we are in the list. Queued songs play without moving it.
     private var anchor: Track?
-    /// The list is the whole library in your own dragged order: songs added later still join its end.
+    /// The list is the whole library in another order (sorted or dragged): songs added later still join its end.
     @ObservationIgnored private var contextFollowsLibrary = false
 
     @ObservationIgnored private var audio: AVAudioPlayer?
@@ -475,6 +532,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     @ObservationIgnored private var gaplessTask: Task<Void, Never>?
     /// Crossfade: the old song keeps fading out here after the new one has taken over.
     @ObservationIgnored private var fadingOut: AVAudioPlayer?
+    /// The saved queue is back. Saving before that would replace it with an empty one.
+    @ObservationIgnored private var restored = false
     @ObservationIgnored private var reloading = false
     @ObservationIgnored private var reloadAgain = false
     /// Callers that asked for a reload while one was already running, woken when that reload (and its follow-up) is done.
@@ -496,6 +555,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// Seconds already counted towards a play for the song restored at launch, so a relaunch mid-song doesn't count it twice.
     @ObservationIgnored private var resumedListening: (name: String, seconds: Double)?
     @ObservationIgnored private var resumeAfterInterruption = false
+    @ObservationIgnored private var interruptedOnHeadphones = false
     @ObservationIgnored private var playingSince: Date?
     @ObservationIgnored private var listenedThisSong: TimeInterval = 0
     @ObservationIgnored private var meterLow: Float = -30
@@ -603,15 +663,22 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         if fm.fileExists(atPath: haptics.path) { try? fm.removeItem(at: haptics) }
         for k in ["musicHaptics", "musicHapticsPaused", "musicHapticsStrength"] { UserDefaults.standard.removeObject(forKey: k) }
         observeSession()
+        // Up to 4.0.6 the song list was in Caches, which iOS empties when storage is low.
+        try? fm.moveItem(at: fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("library.json"), to: libraryFile)
         // Show the saved song list on the very first frame, then check the folder for changes.
         if let data = try? Data(contentsOf: libraryFile),
            let items = try? JSONDecoder().decode([SavedTrack].self, from: data) {
             tracks = items.map { Track(url: dir.appendingPathComponent($0.name, isDirectory: false), title: $0.title, artist: $0.artist, added: $0.added) }
+            libraryLoading = false
             restore()
         }
         let d = dir
+        let housekeeping = Task.detached(priority: .utility) { Self.startupHousekeeping(music: d) }
+        // Imports wait for it: its cleanup of leftover copies could delete a song that's just being added
+        // (an AirDrop that launched the app).
+        importTail = Task { _ = await housekeeping.value }
         Task {
-            let inbox = await Task.detached(priority: .utility) { Self.startupHousekeeping(music: d) }.value
+            let inbox = await housekeeping.value
             if !inbox.isEmpty { await importFiles(inbox) }
             await reload()
             restore()
@@ -653,10 +720,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             .map { dir.appendingPathComponent($0.lastPathComponent, isDirectory: false) }
     }
 
-    /// Small file in Caches with every song's tags, so launch doesn't re-read all the files.
+    /// Small file with every song's tags, so launch doesn't re-read all the files.
     private struct SavedTrack: Codable { let name, title, artist: String; let added: Date }
-    @ObservationIgnored private let libraryFile = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("library.json")
+    @ObservationIgnored private let libraryFile = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("library.json", isDirectory: false)
 
     private func saveLibrary() {
         let items = tracks.map { SavedTrack(name: $0.url.lastPathComponent, title: $0.title, artist: $0.artist, added: $0.added) }
@@ -685,6 +752,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             await reloadOnce()
         } while reloadAgain
         reloading = false
+        libraryLoading = false
         let waiters = reloadWaiters
         reloadWaiters.removeAll()
         for w in waiters { w.resume() }
@@ -715,6 +783,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             if let t = infoTrack, names.contains(t.url.lastPathComponent) { infoTrack = nil }
         }
         let fresh = urls.filter { !before.contains($0) || refresh.contains($0.lastPathComponent) }
+        // Nothing new or gone (almost every time the app opens): don't rebuild and sort the whole library again.
+        guard !removed.isEmpty || !fresh.isEmpty else { return }
         var loaded: [Track] = []
         if !fresh.isEmpty {
             // At most 8 files at once, so importing hundreds of songs doesn't spike memory.
@@ -811,14 +881,19 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func performImport(_ urls: [URL]) async {
         let d = dir
-        let (skipped, replaced) = await Task.detached(priority: .userInitiated) { await Self.copyIn(urls, to: d) }.value
-        // A replaced song is indexed again (its lyrics may differ).
-        for name in replaced { LyricsIndex.shared.forget(name) }
+        importProgress = ImportProgress(total: urls.count)
+        defer { importProgress = nil }
+        let report: @Sendable (Int) async -> Void = { [weak self] n in await self?.importReached(n) }
+        let (skipped, replaced) = await Task.detached(priority: .userInitiated) { await Self.copyIn(urls, to: d, report: report) }.value
         if !replaced.isEmpty {
             // A new version of a song: its cover, tags and lyrics are read again (it keeps its place, plays and favorite).
             Artwork.forget(replaced.map { dir.appendingPathComponent($0, isDirectory: false) })
-            // The old file's saved lyrics must not survive the replacement (a synced copy would win over the new file's).
-            for name in replaced { LyricsStore.forget(name) }
+            // The old file's saved lyrics must not survive the replacement (a synced copy would win over the new file's),
+            // and it's indexed again. A version picked by hand in Choose Lyrics stays.
+            for name in replaced where LyricsStore.saved(name)?.pinned != true {
+                LyricsStore.forget(name)
+                LyricsIndex.shared.forget(name)
+            }
             await reload(refreshing: Set(replaced))
             if let c = current, replaced.contains(c.url.lastPathComponent) {
                 lyricsFor = nil
@@ -829,10 +904,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             await reload()
         }
         guard !skipped.isEmpty else { return }
-        let kinds = "Pulse plays MP3, AAC (M4A, M4B), WAV, AIFF, FLAC and CAF files."
-        importNotice = skipped.count == 1 ? "“\(skipped[0])” couldn't be added. \(kinds)"
-            : "\(skipped.count) files couldn't be added (\(skipped.prefix(3).joined(separator: ", "))\(skipped.count > 3 ? "…" : "")). \(kinds)"
+        let names = skipped.map(\.name)
+        var parts = [names.count == 1 ? "“\(names[0])” couldn't be added."
+                     : "\(names.count) files couldn't be added (\(names.prefix(3).joined(separator: ", "))\(names.count > 3 ? "…" : ""))."]
+        for s in skipped where !parts.contains(s.reason.rawValue) { parts.append(s.reason.rawValue) }
+        importNotice = parts.joined(separator: " ")
     }
+
+    private func importReached(_ n: Int) { importProgress?.done = n }
 
     /// Total size of everything Pulse keeps on disk (songs, covers, lyrics, small state files), for Settings.
     func storageUsed() async -> Int64 { await storageBreakdown().total }
@@ -852,7 +931,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             b.songs = files.reduce(Int64(0)) { $0 + Self.bytes(of: $1) }
             b.artwork = Self.bytes(in: art)
             b.lyrics = Self.bytes(in: lyrics) + Self.bytes(of: lyricsIndex)
-            b.data = Self.bytes(of: queue) + Self.bytes(of: library) + Self.bytes(of: ListenStats.file)
+            b.data = Self.bytes(of: queue) + Self.bytes(of: library) + Self.bytes(of: ListenStats.file) + Self.bytes(of: ListenStats.backup)
             return b
         }.value
     }
@@ -942,14 +1021,15 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         if let e = coordError ?? copyError { throw e }
     }
 
-    /// Returns the names of the files that couldn't be added, and of the songs replaced by a new version.
-    nonisolated private static func copyIn(_ urls: [URL], to dir: URL) async -> (skipped: [String], replaced: [String]) {
+    /// Returns the files that couldn't be added, and the names of the songs replaced by a new version.
+    nonisolated private static func copyIn(_ urls: [URL], to dir: URL, report: @Sendable (Int) async -> Void) async
+        -> (skipped: [SkippedFile], replaced: [String]) {
         let fm = FileManager.default
         // AirDrop / share sheet copies land in an "Inbox" folder inside the app (Documents/Inbox or tmp/…-Inbox):
         // move those (no second copy left behind). Anything else (Files, iCloud Drive) is copied, the original stays.
         let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
         var inboxes = Set<URL>()
-        var skipped: [String] = []
+        var skipped: [SkippedFile] = []
         var replaced: [String] = []
         func size(_ u: URL) -> Int { (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1 }
         // Library files by size, so an exact copy under another file name is caught too (only same-size files are compared).
@@ -957,7 +1037,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         for f in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? [] {
             bySize[size(f), default: []].append(f)
         }
-        for u in urls {
+        for (i, u) in urls.enumerated() {
+            await report(i)
             let ok = u.startAccessingSecurityScopedResource()
             defer { if ok { u.stopAccessingSecurityScopedResource() } }
             let src = u.resolvingSymlinksInPath()
@@ -966,19 +1047,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             if fromInbox { inboxes.insert(parent) }
             // Only formats the library can show, so nothing gets copied in and then "vanishes".
             guard exts.contains(u.pathExtension.lowercased()) else {
-                skipped.append(u.lastPathComponent)
+                skipped.append(SkippedFile(u.lastPathComponent, .format))
                 if fromInbox { try? fm.removeItem(at: u) }
                 continue
             }
             // Already a file of the library itself.
             if src.deletingLastPathComponent().path == dir.resolvingSymlinksInPath().path { continue }
-            // AirDrop that launched the app: launch already moved it from Documents/Inbox into the library.
-            if fromInbox, !fm.fileExists(atPath: src.path) {
-                if !fm.fileExists(atPath: dir.appendingPathComponent(u.lastPathComponent, isDirectory: false).path) {
-                    skipped.append(u.lastPathComponent)
-                }
-                continue
-            }
+            // AirDrop that launched the app: launch and "Open with" both bring it here, and the first one already took it.
+            if fromInbox, !fm.fileExists(atPath: src.path) { continue }
             // Bring the file in first (a coordinated copy downloads an iCloud file that isn't on the phone yet), then run
             // every check on that local copy. Checking the original first failed on iCloud files still in the cloud.
             // Hidden ".incoming-" name: a kill mid-copy never leaves a half song in the library (cleaned at launch).
@@ -987,12 +1063,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 if fromInbox { try fm.moveItem(at: u, to: tmp) } else { try coordinatedCopy(from: u, to: tmp) }
             } catch {
                 try? fm.removeItem(at: tmp)
-                skipped.append(u.lastPathComponent)
+                skipped.append(SkippedFile(u.lastPathComponent, error: error))
                 continue
             }
             guard let tmpDuration = audioDuration(tmp) else {
                 try? fm.removeItem(at: tmp)
-                skipped.append(u.lastPathComponent)
+                skipped.append(SkippedFile(u.lastPathComponent, .format))
                 continue
             }
             // Already in the library under another name: same size and the very same bytes.
@@ -1041,7 +1117,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                 }
             } catch {
                 try? fm.removeItem(at: tmp)
-                skipped.append(u.lastPathComponent)
+                skipped.append(SkippedFile(u.lastPathComponent, error: error))
             }
         }
         // Don't leave empty "Inbox" folders behind.
@@ -1200,6 +1276,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// Shuffled, the picked song is moved to right after the one playing, so Back returns to the song you were on
     /// (it used to go to whatever sat above the picked song in the shuffle order). The songs you skipped over stay up next.
     func jump(to t: Track) {
+        // Repeat One's only row is the playing song, which may come from Playing Next: start it over, the list keeps its place.
+        if repeatMode == .one, t == current { start(t); return }
         let was = anchor, wasShuffled = shuffled
         if shuffle, let a = was, a != t, let j = shuffled.firstIndex(of: t) {
             shuffled.remove(at: j)
@@ -1235,7 +1313,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func setContext(_ list: [Track]?) {
         context = (list == nil || list == tracks || list?.isEmpty == true) ? nil : list
-        contextFollowsLibrary = false
+        // The whole library in another sort order is still the whole library: songs added later join its end.
+        contextFollowsLibrary = context != nil && list?.count == tracks.count
     }
 
     private func setShuffle(_ on: Bool) {
@@ -1380,10 +1459,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// New song fades in while the old one fades out; the player shows the new song straight away.
     private func blend(from old: AVAudioPlayer, to p: AVAudioPlayer, track t: Track, over cf: TimeInterval) {
-        endFade()
         // Always fade up to full player volume: reading `old.volume` mid-fade caused permanent volume decay.
         p.volume = 0
-        p.play()
+        // Won't start: this song plays to its end, which then starts the next one normally.
+        guard p.play() else { return }
+        endFade()
         p.setVolume(1, fadeDuration: cf)
         old.setVolume(0, fadeDuration: cf)
         fadingOut = old
@@ -1418,8 +1498,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             if left <= 0 { return true }
             // One long sleep can wake up seconds late (iOS bunches timers together, more with the screen off), which missed
             // the crossfade/gapless moment and left a short gap between songs. Sleeping half the time left each round
-            // (about 9 wake-ups per song) with a tight tolerance lands on time. Pause, seek, skip and calls cancel it.
-            try? await Task.sleep(for: .seconds(left > 1 ? left / 2 : left), tolerance: .milliseconds(10))
+            // (about 9 wake-ups per song) lands on time: the early naps may run late (iOS then joins them with other work,
+            // which saves battery), only the last ones are exact. Pause, seek, skip and calls cancel it.
+            try? await Task.sleep(for: .seconds(left > 1 ? left / 2 : left),
+                                  tolerance: left > 4 ? .seconds(left / 8) : .milliseconds(10))
         }
         return false
     }
@@ -1456,8 +1538,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// timed lyrics found there replace the file's plain ones.
     private func loadLyrics(_ t: Track, duration: TimeInterval) {
         let key = t.url.lastPathComponent
-        guard lyricsFor != key else { return }
+        let again = lyricsFor == key
+        guard !again || lyricsRetry else { return }
         lyricsFor = key
+        lyricsRetry = false
         lyricsTask?.cancel()
         // The saved copy is a few KB: read right away, so saved timed lyrics show on the same frame as the new song
         // (waiting for it flashed the loading spinner at every song change).
@@ -1469,8 +1553,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             lyricsLoading = false
             return
         }
-        lyrics = saved?.synced.flatMap { Lyrics(synced: $0, key: key) }
+        if !again { lyrics = saved?.synced.flatMap { Lyrics(synced: $0, key: key) } }
         lyricsLoading = true
+        let stale = saved?.stale(artist: t.artist) == true
         lyricsTask = Task { [weak self] in
             let embedded = await Player.embeddedLyrics(t.url)
             guard let self, !Task.isCancelled, self.lyricsFor == key else { return }
@@ -1484,20 +1569,28 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             // Also saved word-timed versions (from 3.1–3.5.2): asked again once, so they're replaced by the normal
             // line-timed lyrics (a word-timed copy is kept only if LRCLIB has nothing else).
             let upgrade = saved.map { ($0.v == nil && $0.synced != nil) || (($0.v ?? 0) < 2 && $0.synced?.contains("<") == true) } ?? false
-            if self.lyrics?.synced == true, !upgrade { self.lyricsLoading = false; return }
-            if let embedded, self.lyrics == nil { self.lyrics = Lyrics(plain: embedded, key: key, online: false) }
+            if self.lyrics?.synced == true, !upgrade, !stale { self.lyricsLoading = false; return }
+            let own = embedded.flatMap { Lyrics(plain: $0, key: key, online: false) }
+            if self.lyrics == nil { self.lyrics = own }
             var s = saved
             // Not asked yet, or LRCLIB had no timed lyrics yet (it keeps growing, and plain-only can later gain them): ask.
-            let ask = saved?.pinned != true && (upgrade || (s.map { $0.synced == nil && !$0.instrumental && $0.checked.timeIntervalSinceNow < -7 * 86400 } ?? true))
-            if ask, let fresh = await LyricsStore.fetch(title: t.title, artist: t.artist, duration: duration) {
-                // An upgrade that found nothing timed keeps the old timed lyrics (just marked as asked).
-                if upgrade, fresh.synced == nil, var old = saved {
-                    old.v = 2
-                    s = old
-                } else {
-                    s = fresh
+            let ask = saved?.pinned != true && (stale || upgrade || (s.map { $0.synced == nil && !$0.instrumental && $0.checked.timeIntervalSinceNow < -7 * 86400 } ?? true))
+            if ask {
+                let fresh = await LyricsStore.fetch(title: t.title, artist: t.artist, duration: duration)
+                if let fresh {
+                    // An upgrade that found nothing timed keeps the old timed lyrics (just marked as asked).
+                    if upgrade, !stale, fresh.synced == nil, var old = saved {
+                        old.v = LyricsStore.Saved.version
+                        s = old
+                    } else {
+                        s = fresh
+                        // The old copy may be another song's: nothing of it stays on screen.
+                        if stale, fresh.synced == nil, self.lyricsFor == key { self.lyrics = own }
+                    }
+                } else if !Task.isCancelled, self.lyricsFor == key {
+                    self.lyricsRetry = true
                 }
-                if let s {
+                if fresh != nil, let s, LyricsStore.saved(key)?.pinned != true {
                     await LyricsStore.save(s, key)
                     // Already indexed songs get the new lyrics (no new songs are added here: that's Settings' job).
                     LyricsIndex.shared.update(key, s.synced ?? s.plain)
@@ -1521,8 +1614,19 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         LyricsIndex.shared.update(key, s.synced ?? s.plain)
         guard lyricsFor == key else { return }
         lyricsTask?.cancel()
+        lyricsRetry = false
         lyricsLoading = false
         lyrics = o.synced.flatMap { Lyrics(synced: $0, key: key) } ?? o.plain.flatMap { Lyrics(plain: $0, key: key, online: true) }
+    }
+
+    /// Choose Lyrics → Automatic: forgets the pick, so the file's own lyrics or LRCLIB's best match show again.
+    func useAutomaticLyrics(for t: Track) {
+        let key = t.url.lastPathComponent
+        LyricsStore.forget(key)
+        Task { LyricsIndex.shared.update(key, await Player.embeddedLyrics(t.url)) }
+        guard lyricsFor == key else { return }
+        lyricsFor = nil
+        loadLyrics(t, duration: duration)
     }
 
     func resume(_ on: Bool) {
@@ -1558,7 +1662,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// 20-second track can count too.
     private func playThreshold(_ duration: TimeInterval) -> TimeInterval {
         guard duration.isFinite, duration > 0 else { return 30 }
-        return min(30, max(1, duration * 0.9))
+        // With crossfade a song hands over before its end: a short one played right up to there counts too.
+        return min(30, max(1, (duration - min(crossfade, duration / 2)) * 0.9))
     }
 
     /// Adds the time played since the last check to the stats, then starts a new stretch if still playing.
@@ -1576,6 +1681,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                     stats.countPlay(song, at: now)
                 }
                 listenedThisSong += d
+                // Always what the stats already count, so a play is never counted twice or missed after a relaunch.
+                UserDefaults.standard.set(listenedThisSong, forKey: "listenedSeconds")
                 saveStats()
             }
         }
@@ -1587,6 +1694,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private func saveStats() { statsWriter.submit(stats) }
 
     func resetStats() {
+        ListenStats.forgetSaved()
         stats = ListenStats()
         saveStats()
         listenedThisSong = 0
@@ -1672,7 +1780,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// `restart: false` always goes to the previous song (mini player swipe), like Apple Music.
     func prev(restart: Bool = true) {
-        if restart, time > 3 { seek(0); return }
+        if restart, time > 3 {
+            // Starting over is a new listen: played through again, it counts as another play.
+            logListening()
+            listenedThisSong = 0
+            seek(0)
+            return
+        }
         // Coming back from a queued song returns to the song the list was on.
         if let a = anchor, current != a, start(a) { return }
         // First song with repeat off: back to its start, instead of jumping to the end of the list.
@@ -1831,6 +1945,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     func saveState(flush: Bool = true) {
         stopMeter()
         logListening()
+        guard restored else { return }
         let d = UserDefaults.standard
         d.set(current?.url.lastPathComponent, forKey: "lastSong")
         d.set(time, forKey: "lastTime")
@@ -1840,33 +1955,44 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     /// Keeps the saved position and listening stats close while playing, so a background kill doesn't lose hours of a long track.
+    /// One small value every 30 s, with slack so iOS can do it while the phone is awake anyway. The stats are saved on every
+    /// pause and song change, so in between only long tracks need it.
     private func startPositionSaving() {
         positionTask?.cancel()
+        UserDefaults.standard.set(current?.url.lastPathComponent, forKey: "listenedSong")
+        UserDefaults.standard.set(listenedThisSong, forKey: "listenedSeconds")
         positionTask = Task { [weak self] in
             var ticks = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(20))
-                guard !Task.isCancelled, let self, self.isPlaying, let t = self.current else { return }
+                try? await Task.sleep(for: .seconds(30), tolerance: .seconds(15))
+                guard !Task.isCancelled, let self, self.isPlaying else { return }
                 ticks += 1
-                if ticks % 3 == 0 { self.logListening() }
-                let listened = self.listenedThisSong + (self.playingSince.map { max(0, Date.now.timeIntervalSince($0)) } ?? 0)
-                let d = UserDefaults.standard
-                d.set(t.url.lastPathComponent, forKey: "lastSong")
-                d.set(self.time, forKey: "lastTime")
-                d.set(listened, forKey: "listenedSeconds")
-                d.set(t.url.lastPathComponent, forKey: "listenedSong")
+                if ticks % 10 == 0 { self.logListening() }
+                UserDefaults.standard.set(self.time, forKey: "lastTime")
             }
         }
     }
 
     @ObservationIgnored private let queueFile = Player.queueURL
+    /// The lists as last written to queue.json.
+    @ObservationIgnored private var savedQueue: QueueSnapshot?
 
     private func saveQueue(flush: Bool = false) {
         // A snapshot (copy-on-write, no copying here) is encoded on the background queue: with shuffle on, or a
         // whole-library custom sort, it can be every file name in the library. `flush` is used when the app is going
         // to the background, where a detached write might not get a chance to finish.
-        queueWriter.submit(QueueSnapshot(upNext: upNext, context: context, followsLibrary: contextFollowsLibrary,
-                                         shuffled: shuffle ? shuffled : [], anchor: anchor), flush: flush)
+        guard restored else { return }
+        // Every song moves the place in the list, but the lists themselves rarely change: then only that name is saved
+        // instead of writing every song name of the shuffle order again.
+        UserDefaults.standard.set(anchor?.url.lastPathComponent ?? "", forKey: "queueAnchor")
+        let q = QueueSnapshot(upNext: upNext, context: context, followsLibrary: contextFollowsLibrary, shuffled: shuffle ? shuffled : [])
+        if q == savedQueue {
+            // Still waits for stats that are being written.
+            if flush { Self.saver.sync {} }
+            return
+        }
+        savedQueue = q
+        queueWriter.submit(q, flush: flush)
     }
 
     /// True if a saved shuffle order came back (then it isn't reshuffled).
@@ -1878,7 +2004,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         upNext = named(q.upNext)
         if let c = q.context.map(named), !c.isEmpty { context = c } else { context = nil }
         contextFollowsLibrary = q.followsLibrary && context != nil
-        anchor = q.anchor.flatMap { byName[$0] }
+        anchor = (UserDefaults.standard.string(forKey: "queueAnchor") ?? q.anchor).flatMap { byName[$0] }
         let hadShuffle = shuffle && !q.shuffled.isEmpty
         if hadShuffle { shuffled = named(q.shuffled) }
         // Songs added or removed since then are folded in.
@@ -1887,10 +2013,15 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     private func restore() {
-        guard current == nil else { return }
+        guard current == nil else {
+            // A song picked before the saved queue was back wins: from here on the queue is saved again.
+            if !restored { restored = true; saveQueue() }
+            return
+        }
         // The queue, play order and shuffle round are worth restoring even without a song left playing
         // (deleting the last song clears lastSong), so the saved Up Next isn't silently dropped.
         let hadShuffle = restoreQueue()
+        restored = true
         guard let name = UserDefaults.standard.string(forKey: "lastSong"),
               let t = tracks.first(where: { $0.url.lastPathComponent == name }) else { return }
         if anchor == nil { anchor = t }
@@ -2002,10 +2133,15 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             let began = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue
             let opts = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let shouldResume = opts & AVAudioSession.InterruptionOptions.shouldResume.rawValue != 0
+            let onSpeaker = Player.onSpeaker
             Task { @MainActor in
                 guard let self else { return }
                 if began {
-                    self.resumeAfterInterruption = self.isPlaying
+                    // A second one (an alarm during a call) finds the music already paused: it still resumes after both.
+                    if self.isPlaying {
+                        self.resumeAfterInterruption = true
+                        self.interruptedOnHeadphones = !onSpeaker
+                    }
                     // iOS has usually paused it already; making sure means the call's time never counts as listening.
                     self.audio?.pause()
                     self.isPlaying = false
@@ -2017,10 +2153,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
                     // The call can outlast the app (jetsam): remember where we are before iOS takes it.
                     self.saveState()
                     self.updateNowPlaying()
+                } else if shouldResume, self.resumeAfterInterruption {
+                    self.resumeInterrupted()
                 } else {
-                    let again = shouldResume && self.resumeAfterInterruption
                     self.resumeAfterInterruption = false
-                    if again { self.resume(true) }
                 }
             }
         }
@@ -2037,6 +2173,24 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.recoverFromReset() }
         }
+    }
+
+    /// True when sound comes out of the iPhone itself.
+    nonisolated private static var onSpeaker: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs
+            .allSatisfy { [AVAudioSession.Port.builtInSpeaker, .builtInReceiver].contains($0.portType) }
+    }
+
+    /// Carries on after a call or alarm. If another one still holds the audio, the next "ended" tries again.
+    private func resumeInterrupted() {
+        guard (try? AVAudioSession.sharedInstance().setActive(true)) != nil else { return }
+        // The headphones went away meanwhile: stay paused instead of playing out loud.
+        if interruptedOnHeadphones, Self.onSpeaker {
+            resumeAfterInterruption = false
+            releaseSession()
+            return
+        }
+        resume(true)
     }
 
     private func recoverFromReset() {
@@ -2065,21 +2219,21 @@ fileprivate struct SavedQueue: Codable {
     var context: [String]?
     var followsLibrary: Bool
     var shuffled: [String]
+    /// Only in files from before 4.0.8 (now its own small setting).
     var anchor: String?
 }
 
 /// The queue as it is when saved; turned into file names and JSON on the save queue.
-fileprivate struct QueueSnapshot: Sendable {
+fileprivate struct QueueSnapshot: Equatable, Sendable {
     let upNext: [Track]
     let context: [Track]?
     let followsLibrary: Bool
     let shuffled: [Track]
-    let anchor: Track?
 
     func write(to file: URL) {
         let name = { (t: Track) -> String in t.url.lastPathComponent }
         let q = SavedQueue(upNext: upNext.map(name), context: context?.map(name), followsLibrary: followsLibrary,
-                           shuffled: shuffled.map(name), anchor: anchor.map(name))
+                           shuffled: shuffled.map(name))
         try? JSONEncoder().encode(q).write(to: file, options: .atomic)
     }
 }
@@ -2132,6 +2286,9 @@ final class Spectrum: @unchecked Sendable {
     private var url: URL?
     private var file: AVAudioFile?
     private var buffer: AVAudioPCMBuffer?
+    /// Takes the bit of song between two slices, so the file is read straight on.
+    private var skipped: AVAudioPCMBuffer?
+    private static let maxSkip: AVAudioFramePosition = 8192
     private var failed = false
     private let setup = vDSP_create_fftsetup(11, FFTRadix(kFFTRadix2))
     private var window = [Float](repeating: 0, count: 2048)
@@ -2154,6 +2311,7 @@ final class Spectrum: @unchecked Sendable {
         url = nil
         file = nil
         buffer = nil
+        skipped = nil
         failed = false
         peak = nil
     }
@@ -2187,13 +2345,22 @@ final class Spectrum: @unchecked Sendable {
             url = u
             file = try? AVAudioFile(forReading: u)
             buffer = file.flatMap { AVAudioPCMBuffer(pcmFormat: $0.processingFormat, frameCapacity: AVAudioFrameCount(Self.n)) }
+            skipped = file.flatMap { AVAudioPCMBuffer(pcmFormat: $0.processingFormat, frameCapacity: AVAudioFrameCount(Self.maxSkip)) }
             failed = file == nil || buffer == nil
             peak = nil
         }
         guard !failed, let file, let buffer, let setup, file.length > Int64(Self.n) else { return .failed }
         let rate = file.processingFormat.sampleRate
         guard rate > 0, time.isFinite else { return .failed }
-        file.framePosition = max(0, min(AVAudioFramePosition(time * rate), file.length - AVAudioFramePosition(Self.n)))
+        // Jumping in an MP3 or AAC file makes the decoder start over, 12 times a second. While the song just plays on, reading
+        // up to the new spot is far cheaper; only a real jump (seek, new song) moves the position.
+        let want = max(0, min(AVAudioFramePosition(time * rate), file.length - AVAudioFramePosition(Self.n)))
+        let gap = want - file.framePosition
+        if gap > 0, gap <= Self.maxSkip, let skipped {
+            try? file.read(into: skipped, frameCount: AVAudioFrameCount(gap))
+        } else if gap > 0 || gap < -AVAudioFramePosition(Self.n / 2) {
+            file.framePosition = want
+        }
         guard (try? file.read(into: buffer, frameCount: AVAudioFrameCount(Self.n))) != nil,
               let ch = buffer.floatChannelData else { return .eof }
         let readCount = Int(buffer.frameLength)

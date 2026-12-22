@@ -43,8 +43,6 @@ struct SettingsView: View {
 
                     SettingsGroup("Look and Feel") {
                         SettingsCard {
-                            AccentPicker()
-                            CardDivider()
                             PlayerLookPicker(coverColor: $coverColor,
                                              sample: player.current == nil ? Self.samplePurple : player.background)
                             // Only From Cover has cover colors to move, so the switch only shows then.
@@ -208,7 +206,7 @@ private struct SettingsToggle: View {
                 }
             }
         }
-        // Apple's green switch: a white switch on a white accent (Dark Mode) would hide its knob.
+        // Apple's green switch, like the system's own.
         .tint(.green)
         .padding(.vertical, 12)
     }
@@ -242,7 +240,7 @@ private struct ListeningCard: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label("Your Listening", systemImage: "waveform")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.95))
                 Text(stats.seconds < 1 ? "Nothing yet" : StatsView.big(stats.seconds))
                     .font(.system(size: 34, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
@@ -250,7 +248,7 @@ private struct ListeningCard: View {
                     .minimumScaleFactor(0.6)
                 Label(streak == 1 ? "1 day streak" : "\(streak) day streak", systemImage: "flame.fill")
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(.white.opacity(0.95))
             }
             Spacer(minLength: 0)
             HStack(alignment: .bottom, spacing: 5) {
@@ -298,7 +296,7 @@ private struct CrossfadeControl: View {
                 Spacer(minLength: 8)
                 Text(seconds < 1 ? "Gapless" : "\(Int(seconds)) s")
                     .font(.subheadline.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(Color.pulse)
+                    .foregroundStyle(Color.pulseText)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(Color.pulse.opacity(0.15), in: .capsule)
@@ -316,9 +314,9 @@ private struct CrossfadeControl: View {
 /// Two songs on a timeline: the end of the first fades out over the start of the second by the crossfade length.
 private struct CrossfadeDiagram: View {
     let seconds: Double
-    /// Graphite's grays vanish on the dark card: then the bars use the text color (white in Dark Mode) instead.
-    private var outgoing: Color { Theme.shared.accent == .mono ? Color.primary.opacity(0.5) : .iconBottom }
-    private var incoming: Color { Theme.shared.accent == .mono ? Color.primary : .iconTop }
+    /// The ending song is paler, so the two bars are easy to tell apart.
+    private let outgoing = Color.pulse.opacity(0.5)
+    private let incoming = Color.pulse
 
     var body: some View {
         GeometryReader { g in
@@ -351,43 +349,6 @@ private struct CrossfadeDiagram: View {
 // MARK: - Player color
 
 /// Two mini players side by side: pick the look by tapping it.
-/// Settings → Look and Feel → Accent Color: a row of color dots, the picked one ringed.
-private struct AccentPicker: View {
-    var body: some View {
-        let theme = Theme.shared
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                IconTile(systemImage: "swatchpalette.fill", colors: [.iconTop, .iconBottom])
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Accent Color")
-                    Text(theme.accent.name).font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-            HStack(spacing: 0) {
-                ForEach(Accent.allCases) { a in
-                    let (top, bottom) = a.gradient
-                    Button {
-                        Haptic.select()
-                        withAnimation(.snappy) { theme.accent = a }
-                    } label: {
-                        Circle()
-                            .fill(LinearGradient(colors: [top, bottom], startPoint: .topLeading, endPoint: .bottomTrailing))
-                            .frame(width: 34, height: 34)
-                            .padding(4)
-                            .overlay { Circle().strokeBorder(Color.primary, lineWidth: theme.accent == a ? 2.5 : 0) }
-                            .frame(maxWidth: .infinity)
-                            .contentShape(.circle)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(a.name)
-                    .accessibilityAddTraits(theme.accent == a ? .isSelected : [])
-                }
-            }
-        }
-        .padding(.vertical, 12)
-    }
-}
-
 private struct PlayerLookPicker: View {
     @Binding var coverColor: Bool
     let sample: Color
@@ -770,7 +731,7 @@ private struct StorageSheet: View {
     private static func entries(_ b: StorageBreakdown) -> [StorageEntry] {
         [
             StorageEntry(title: "Songs", subtitle: b.songCount == 1 ? "1 file" : "\(b.songCount) files",
-                         icon: "music.note", colors: [.iconTop, .iconBottom], barColor: .iconTop, bytes: b.songs),
+                         icon: "music.note", colors: [.iconTop, .iconBottom], barColor: .white, bytes: b.songs),
             StorageEntry(title: "Cover Art", subtitle: "Saved covers for the list",
                          icon: "photo.fill", colors: [.orange, .yellow], barColor: .orange, bytes: b.artwork),
             StorageEntry(title: "Lyrics", subtitle: "Timed and plain lyrics, kept offline",
@@ -810,7 +771,7 @@ private struct StorageHero: View {
         VStack(alignment: .leading, spacing: 4) {
             Label("Used by Pulse", systemImage: "internaldrive.fill")
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(.white.opacity(0.95))
             Text(total.formatted(.byteCount(style: .file)))
                 .font(.system(size: 40, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
@@ -819,7 +780,7 @@ private struct StorageHero: View {
                 .contentTransition(.numericText())
             Text(summary)
                 .font(.footnote.weight(.medium))
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(.white.opacity(0.9))
             StorageBar(parts: parts, total: total)
                 .padding(.top, 12)
         }

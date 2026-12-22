@@ -191,13 +191,10 @@ struct WrappedView: View {
 
             // Tap zones: left third back, the rest forward.
             HStack(spacing: 0) {
-                Color.clear.contentShape(.rect).frame(maxWidth: .infinity)
-                    .onTapGesture { go(-1, pages.count) }
-                Color.clear.contentShape(.rect).frame(maxWidth: .infinity)
-                    .onTapGesture { go(1, pages.count) }
-                    .frame(maxWidth: .infinity)
-                Color.clear.contentShape(.rect).frame(maxWidth: .infinity)
-                    .onTapGesture { go(1, pages.count) }
+                ForEach(0..<3, id: \.self) { i in
+                    Color.clear.contentShape(.rect).frame(maxWidth: .infinity)
+                        .onTapGesture { tap(i == 0 ? -1 : 1, pages.count) }
+                }
             }
             .ignoresSafeArea()
 
@@ -215,6 +212,12 @@ struct WrappedView: View {
             go(1, pages.count)
         }
         .task(id: period) { shareImage = nil }
+    }
+
+    /// Nothing comes before the intro, so there every tap goes on (its "Tap to continue" is in the left third).
+    private func tap(_ step: Int, _ count: Int) {
+        // The tap that closes the period menu must not turn the page.
+        if !MenuGuard.swallowTap() { go(page == 0 ? 1 : step, count) }
     }
 
     private func go(_ step: Int, _ count: Int) {
@@ -451,12 +454,18 @@ struct WrappedView: View {
     private func habits(_ d: WrapData) -> some View {
         VStack(alignment: .leading, spacing: 26) {
             Spacer()
-            Text("You kept showing up").font(.system(size: 36, weight: .black))
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Your highlights").font(.title3.weight(.semibold)).opacity(0.85)
+                Text("You kept showing up").font(.system(size: 36, weight: .black))
+            }
             habit("calendar", "\(d.daysWithMusic)", d.daysWithMusic == 1 ? "day with music" : "days with music")
             habit("flame.fill", "\(d.longestStreak)", d.longestStreak == 1 ? "day streak, your longest" : "days in a row, your longest streak")
             if let b = d.bestDay {
                 habit("trophy.fill", StatsView.time(b.seconds),
                       "on \(b.date.formatted(Calendar.current.isDate(b.date, equalTo: .now, toGranularity: .year) ? .dateTime.weekday(.wide).day().month(.wide) : .dateTime.day().month(.wide).year())), your biggest day")
+            }
+            if !player.favorites.isEmpty {
+                habit("star.fill", "\(player.favorites.count)", player.favorites.count == 1 ? "favorite song so far" : "favorite songs so far")
             }
             Spacer()
         }

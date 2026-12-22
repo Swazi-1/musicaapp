@@ -40,9 +40,10 @@ struct Lyrics: Sendable {
         if first.time >= 4 { lines.append(LyricLine(id: 0, time: 0, text: "")) }
         for (n, p) in parsed.enumerated() {
             if p.text.isEmpty {
-                // Only pauses long enough to notice get dots, and never two in a row.
-                let next = parsed[(n + 1)...].first?.time ?? .infinity
-                guard next - p.time >= 4, lines.last.map({ !$0.text.isEmpty }) ?? false else { continue }
+                // Only pauses long enough to notice get dots, never two in a row, and none after the last line
+                // (nothing comes to fill them).
+                guard let next = parsed[(n + 1)...].first(where: { !$0.text.isEmpty })?.time,
+                      next - p.time >= 4, lines.last.map({ !$0.text.isEmpty }) ?? false else { continue }
             }
             lines.append(LyricLine(id: lines.count, time: p.time, text: p.text, words: p.words, wordsEnd: p.end))
         }
@@ -144,9 +145,10 @@ struct Lyrics: Sendable {
             guard let m = Double(p[0]), m >= 0 else { return nil }
             return m * 60 + sec
         case 3:
-            // "h:mm:ss.xx" (long podcasts and live recordings use it; these lines used to be dropped).
-            guard let h = Double(p[0]), let m = Double(p[1]), h >= 0, m >= 0, m < 60 else { return nil }
-            return h * 3600 + m * 60 + sec
+            guard let a = Double(p[0]), let b = Double(p[1]), a >= 0, b >= 0, b < 60 else { return nil }
+            // "h:mm:ss.xx" (long podcasts and live recordings). Without a decimal point it's "mm:ss:xx", as some files write it.
+            if last.contains(".") || last.contains(",") { return a * 3600 + b * 60 + sec }
+            return a * 60 + b + sec / pow(10, Double(last.count))
         default:
             return nil
         }
@@ -159,14 +161,21 @@ struct Lyrics: Sendable {
 /// so they show instantly and offline after that. Only the song's title, artist and length are sent.
 enum LyricsStore {
     struct Saved: Codable, Sendable {
+        /// 2 = line-timed lyrics are preferred (3.5.3). 3 = title and artist are checked too (4.0.7).
+        static let version = 3
         var synced: String?
         var plain: String?
         var instrumental = false
         var checked = Date.now
-        /// 2 = saved since line-timed lyrics are preferred (3.5.3). Older word-timed saves are asked once more.
-        var v: Int? = 2
+        var v: Int? = Saved.version
         /// Picked by hand in Choose Lyrics: never swapped for LRCLIB's own pick again.
         var pinned: Bool? = nil
+
+        /// Saved before 4.0.7, when a song without an artist could get another song's lyrics, and a failed request or an
+        /// instrumental of another length counted as "none": asked once more.
+        func stale(artist: String) -> Bool {
+            pinned != true && (v ?? 0) < Self.version && (artist.isEmpty || instrumental || (synced == nil && plain == nil))
+        }
     }
 
     private struct Record: Decodable {
@@ -214,27 +223,75 @@ enum LyricsStore {
     nonisolated(unsafe) private static let parenRegex = try? NSRegularExpression(pattern: "\\s*[\\(\\[][^\\)\\]]*[\\)\\]]")
     nonisolated(unsafe) private static let dashRegex = try? NSRegularExpression(pattern: "\\s+-\\s+.*$")
 
-    /// nil = couldn't ask (offline, cancelled): try again next time. A Saved with nothing in it = LRCLIB has none.
-    /// Title + artist, the title without "(feat. …)"/" - Remix" parts, then a free-text search.
-    private static func queries(title: String, artist: String) -> [[URLQueryItem]] {
-        var clean = title
-        if let r = parenRegex {
-            clean = r.stringByReplacingMatches(in: clean, range: NSRange(clean.startIndex..., in: clean), withTemplate: "")
+    /// A track number at the start of a file name ("01 - ", "1. ", "01_").
+    nonisolated(unsafe) private static let numberRegex =
+        try? NSRegularExpression(pattern: "^(?:0\\d{1,2}\\s+(?![-–—])|\\d{1,3}(?:\\s*[.)]\\s+|\\s*_\\s*|\\s+[-–—]\\s+))")
+
+    private static func removing(_ r: NSRegularExpression?, from s: String) -> String {
+        r?.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "") ?? s
+    }
+
+    /// The song to look for. A file without tags is named like "01 - Artist - Title.mp3": the artist is read from that.
+    struct Wanted {
+        var title: String
+        var artist: String
+        /// Read from the file name, so title and artist may be the other way round.
+        var guessed = false
+        /// The title without "(feat. …)", "[HD]" and " - Remix" parts.
+        let clean: String
+
+        init(title t: String, artist a: String) {
+            title = t
+            artist = a
+            if a.isEmpty {
+                let bare = removing(numberRegex, from: t)
+                title = bare.contains(" ") ? bare : bare.replacingOccurrences(of: "_", with: " ")
+                if let dash = title.firstRange(of: #/\s+[-–—]\s+/#) {
+                    artist = String(title[..<dash.lowerBound])
+                    title = String(title[dash.upperBound...])
+                    guessed = true
+                }
+            }
+            clean = simplified(title)
         }
-        if let r = dashRegex {
-            clean = r.stringByReplacingMatches(in: clean, range: NSRange(clean.startIndex..., in: clean), withTemplate: "")
-        }
-        clean = clean.trimmingCharacters(in: .whitespaces)
-        var queries: [[URLQueryItem]] = []
-        if !artist.isEmpty {
-            queries.append([URLQueryItem(name: "track_name", value: title), URLQueryItem(name: "artist_name", value: artist)])
-            if !clean.isEmpty, clean != title {
-                queries.append([URLQueryItem(name: "track_name", value: clean), URLQueryItem(name: "artist_name", value: artist)])
+    }
+
+    private static func simplified(_ title: String) -> String {
+        let s = removing(dashRegex, from: removing(parenRegex, from: title)).trimmingCharacters(in: .whitespaces)
+        return s.isEmpty ? title : s
+    }
+
+    /// Title + artist, the simplified title + artist, then a free-text search.
+    private static func queries(_ w: Wanted) -> [[URLQueryItem]] {
+        var out: [[URLQueryItem]] = []
+        if !w.artist.isEmpty {
+            for title in w.clean == w.title ? [w.title] : [w.title, w.clean] {
+                out.append([URLQueryItem(name: "track_name", value: title), URLQueryItem(name: "artist_name", value: w.artist)])
             }
         }
-        queries.append([URLQueryItem(name: "q", value: "\(clean.isEmpty ? title : clean) \(artist)".trimmingCharacters(in: .whitespaces))])
-        return queries
+        out.append([URLQueryItem(name: "q", value: "\(w.clean) \(w.artist)".trimmingCharacters(in: .whitespaces))])
+        return out
     }
+
+    /// The free-text search also returns other songs of about the same length: title and artist must match too.
+    static func fits(title: String, artist: String, _ w: Wanted) -> Bool {
+        func words(_ s: String) -> [String] { s.searchFolded.split { !$0.isLetter && !$0.isNumber }.map(String.init) }
+        func sameTitle(_ a: String, _ b: String) -> Bool {
+            let x = words(a), y = words(b)
+            guard !x.isEmpty, !y.isEmpty else { return a == b }
+            if x.joined() == y.joined() { return true }
+            // One title has all of the other's words ("Halo", "Halo Live"): only trusted when the artist is known too.
+            return !w.artist.isEmpty && (Set(x).isSubset(of: y) || Set(y).isSubset(of: x))
+        }
+        func sameArtist(_ a: String, _ b: String) -> Bool {
+            let x = words(a), y = words(b)
+            return x.joined() == y.joined() || !Set(x).intersection(y).subtracting(["the", "and", "feat", "ft", "x"]).isEmpty
+        }
+        if sameTitle(simplified(title), w.clean), w.artist.isEmpty || sameArtist(artist, w.artist) { return true }
+        return w.guessed && sameTitle(simplified(title), w.artist) && sameArtist(artist, w.clean)
+    }
+
+    private static func fits(_ r: Record, _ w: Wanted) -> Bool { fits(title: r.trackName ?? "", artist: r.artistName ?? "", w) }
 
     /// One version of a song's lyrics on LRCLIB, for Choose Lyrics.
     struct Option: Identifiable, Sendable {
@@ -250,12 +307,14 @@ enum LyricsStore {
         let matches: Bool
     }
 
-    /// Every version LRCLIB has for the song, same length first, timed ones before plain ones. nil = couldn't ask.
+    /// Every version LRCLIB has for the song: matching title and artist first, then the same length, timed ones before
+    /// plain ones. The same text only once. nil = couldn't ask.
     static func options(title: String, artist: String, duration: TimeInterval) async -> [Option]? {
         var seen = Set<String>()
         var out: [(Option, Double)] = []
         var asked = false
-        for q in queries(title: title, artist: artist) {
+        let want = Wanted(title: title, artist: artist)
+        for q in queries(want) {
             if Task.isCancelled { return nil }
             guard let found = await search(q) else { continue }
             asked = true
@@ -285,21 +344,25 @@ enum LyricsStore {
                                byLine: [r.artistName, r.albumName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
                                details: d.joined(separator: " · "), sample: lines.isEmpty ? "" : lines[lines.count / 2],
                                synced: synced, plain: plain, instrumental: instrumental, matches: matches)
-                out.append((o, (off ?? 6) + (synced != nil ? 0 : 2)))
+                out.append((o, (off ?? 6) + (synced != nil ? 0 : 2) + (fits(r, want) ? 0 : 1000)))
             }
         }
         guard asked, !Task.isCancelled else { return nil }
-        return out.sorted { $0.1 < $1.1 }.prefix(20).map(\.0)
+        var texts = Set<String>()
+        return out.sorted { $0.1 < $1.1 }.map(\.0)
+            .filter { texts.insert($0.synced ?? $0.plain ?? "").inserted }.prefix(20).map { $0 }
     }
 
+    /// nil = couldn't ask (offline, cancelled): try again next time. A Saved with nothing in it = LRCLIB has none.
     static func fetch(title: String, artist: String, duration: TimeInterval) async -> Saved? {
-        var asked = false
+        let want = Wanted(title: title, artist: artist)
+        var failed = false
         var fallback: Saved?
-        for q in queries(title: title, artist: artist) {
+        for q in queries(want) {
             if Task.isCancelled { return nil }
-            guard let found = await search(q) else { continue }
-            asked = true
-            if let (r, exact) = best(found, duration) {
+            guard let found = await search(q) else { failed = true; continue }
+            // Without an artist only the title and length are left to go by: the length has to fit closely then.
+            if let (r, exact) = best(found.filter { fits($0, want) }, duration, within: want.artist.isEmpty ? 2 : 5) {
                 // Line-by-line lyrics first (Pulse lights whole lines); the word-timed version only if that's all there is.
                 let synced = exact ? r.syncedLyrics.flatMap { $0.isEmpty ? nil : $0 } : nil
                 let words = exact && synced == nil ? r.lyricsfile.flatMap(wordLRC) : nil
@@ -311,8 +374,11 @@ enum LyricsStore {
                 if fallback == nil { fallback = candidate }
             }
         }
-        if let fallback, !Task.isCancelled { return fallback }
-        return asked && !Task.isCancelled ? Saved() : nil
+        if Task.isCancelled || (failed && fallback == nil) { return nil }
+        var result = fallback ?? Saved()
+        // The request that failed may have had the timed lyrics: ask again on the next play, not in a week.
+        if failed { result.checked = .distantPast }
+        return result
     }
 
     /// LRCLIB's Lyricsfile (YAML) → LRC with word stamps ("[00:12.00]<00:12.00>Hello <00:12.40>world<00:13.10>"),
@@ -418,27 +484,28 @@ enum LyricsStore {
         return try? JSONDecoder().decode([Record].self, from: r.0)
     }
 
-    /// Same song = length within 5 s (another version is timed differently). Timed lyrics first, closest length first.
-    /// `exact`: the length matches, so its timing can be trusted.
-    private static func best(_ found: [Record], _ duration: TimeInterval) -> (Record, exact: Bool)? {
+    /// Same version = length within `limit` seconds (another version is timed differently). Timed lyrics first, closest
+    /// length first. `exact`: the length matches, so its timing can be trusted.
+    private static func best(_ found: [Record], _ duration: TimeInterval, within limit: Double) -> (Record, exact: Bool)? {
         // A record without a length isn't an exact match (that used to let a wrong version win over the right one).
         func off(_ r: Record) -> Double {
-            guard duration > 0, let d = r.duration else { return duration > 0 ? 6 : 0 }
+            guard duration > 0, let d = r.duration else { return duration > 0 ? limit + 1 : 0 }
             return abs(d - duration)
         }
         // Close lengths only; if nothing is close, still try what LRCLIB has (better than showing nothing).
-        let near = found.filter { off($0) <= 5 }
+        let near = found.filter { off($0) <= limit }
         let exact = !near.isEmpty
         let pool = exact ? near : found
-        // No close length: only plain text (or instrumental) is worth taking, timing from another version isn't.
+        // No close length: only plain text is worth taking, timing (or "instrumental") from another version isn't.
         let usable = pool.filter {
             (exact && ($0.syncedLyrics?.isEmpty == false || $0.lyricsfile?.isEmpty == false))
-                || $0.plainLyrics?.isEmpty == false || $0.instrumental == true
+                || $0.plainLyrics?.isEmpty == false || (exact && $0.instrumental == true)
         }
         // Timed lyrics are worth a little length inaccuracy; a much closer plain-only match can still win.
         func score(_ r: Record) -> Double {
             let hasSynced = r.syncedLyrics?.isEmpty == false || r.lyricsfile?.isEmpty == false
-            return off(r) + (hasSynced ? 0 : 2)
+            // An instrumental version only wins when no version has words.
+            return off(r) + (hasSynced ? 0 : r.plainLyrics?.isEmpty == false ? 2 : 100)
         }
         return usable.min { score($0) < score($1) }.map { ($0, exact) }
     }
@@ -454,27 +521,45 @@ struct LyricsChooser: View {
     @Environment(\.dismiss) private var dismiss
     @State private var options: [LyricsStore.Option]?
     @State private var failed = false
-    @State private var current: String?
+    @State private var attempt = 0
+    /// The version picked earlier, nil when Pulse chooses by itself.
+    @State private var pick: LyricsStore.Saved?
 
     var body: some View {
         NavigationStack {
             Group {
                 if let options {
-                    if options.isEmpty {
-                        ContentUnavailableView("No Lyrics Found", systemImage: "quote.bubble",
-                                               description: Text("LRCLIB has no lyrics for this song."))
-                    } else {
-                        List {
-                            Section {
-                                ForEach(options) { row($0) }
-                            } footer: {
-                                Text("Versions from LRCLIB, same length first. The line under each is from the middle of the song, where versions usually differ. Pulse keeps your pick.")
+                    List {
+                        Section {
+                            Button(action: useAutomatic) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("Automatic").font(.body.weight(.semibold))
+                                        Text("The song's own lyrics or the best match").font(.subheadline).foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 0)
+                                    if pick == nil { checkmark }
+                                }
+                                .contentShape(.rect)
                             }
+                            .buttonStyle(.plain)
+                        }
+                        Section {
+                            ForEach(options) { row($0) }
+                        } footer: {
+                            Text(options.isEmpty ? "LRCLIB has no lyrics for this song."
+                                 : "Versions from LRCLIB, same length first. The line under each is from the middle of the song, where versions usually differ. Pulse keeps your pick.")
                         }
                     }
                 } else if failed {
-                    ContentUnavailableView("Couldn't Load Lyrics", systemImage: "wifi.slash",
-                                           description: Text("Check your connection and try again."))
+                    ContentUnavailableView {
+                        Label("Couldn't Load Lyrics", systemImage: "wifi.slash")
+                    } description: {
+                        Text("Check your connection and try again.")
+                    } actions: {
+                        Button("Try Again") { failed = false; attempt += 1 }.buttonStyle(.glass)
+                        if pick != nil { Button("Use Automatic Lyrics", action: useAutomatic) }
+                    }
                 } else {
                     ProgressView()
                 }
@@ -485,16 +570,25 @@ struct LyricsChooser: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
             }
         }
-        .task {
-            let saved = LyricsStore.saved(track.url.lastPathComponent)
-            current = saved?.synced ?? saved?.plain
+        .task(id: attempt) {
+            pick = LyricsStore.saved(track.url.lastPathComponent).flatMap { $0.pinned == true ? $0 : nil }
             let d = (try? await AVURLAsset(url: track.url).load(.duration).seconds) ?? 0
             if let o = await LyricsStore.options(title: track.title, artist: track.artist, duration: d) {
                 options = o
-            } else {
+            } else if !Task.isCancelled {
                 failed = true
             }
         }
+    }
+
+    private var checkmark: some View {
+        Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(.tint)
+    }
+
+    private func useAutomatic() {
+        Haptic.success()
+        player.useAutomaticLyrics(for: track)
+        dismiss()
     }
 
     private func row(_ o: LyricsStore.Option) -> some View {
@@ -515,9 +609,7 @@ struct LyricsChooser: View {
                     }
                 }
                 Spacer(minLength: 0)
-                if current != nil, current == (o.synced ?? o.plain) {
-                    Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(.tint)
-                }
+                if let pick, (pick.synced ?? pick.plain) == (o.synced ?? o.plain) { checkmark }
             }
             .contentShape(.rect)
         }
@@ -602,11 +694,13 @@ struct LyricsView: View {
                     resume?.cancel()
                     resume = Task {
                         try? await Task.sleep(for: .seconds(2.5))
-                        guard !Task.isCancelled else { return }
+                        // Paused, you can read ahead for as long as you like.
+                        guard !Task.isCancelled, player.isPlaying else { return }
                         follow(proxy)
                     }
                 }
             }
+            .onChange(of: player.isPlaying) { _, playing in if playing, !following { follow(proxy) } }
             .task(id: SyncKey(seek: player.seekCount, playing: player.isPlaying, visible: phase == .active)) {
                 await track(l, proxy)
             }
@@ -618,6 +712,7 @@ struct LyricsView: View {
         let away = CGFloat(min(abs(line.id - active), 3))
         // Like Apple Music: tap a line to play from it (also while paused). A soft highlight shows while pressed.
         return Button {
+            if MenuGuard.swallowTap() { return }
             resume?.cancel()
             following = true
             Haptic.select()
@@ -701,7 +796,7 @@ private struct PauseDots: View {
     private static func ease(_ x: Double) -> Double { let c = min(max(x, 0), 1); return c * c * (3 - 2 * c) }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: !(on && player.isPlaying))) { ctx in
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !(on && player.isPlaying))) { ctx in
             let now = on ? player.lyricsTime : start
             // Lyrics light the next line 0.2 s early, so be gone by then.
             let stop = end - 0.2
@@ -910,7 +1005,10 @@ final class LyricsIndex {
                 let key = t.url.lastPathComponent
                 var text: String?
                 var asked = false
-                let saved = await Task.detached(priority: .utility) { LyricsStore.saved(key) }.value
+                let artist = t.artist
+                let saved = await Task.detached(priority: .utility) {
+                    LyricsStore.saved(key).flatMap { $0.stale(artist: artist) ? nil : $0 }
+                }.value
                 if let s = saved, let found = s.synced ?? s.plain {
                     text = found
                 } else if let e = await Player.embeddedLyrics(t.url) {
@@ -976,10 +1074,13 @@ final class LyricsIndex {
 }
 
 extension String {
-    /// Lowercased, accent- and width-free: searched with a plain `.literal` match, which is many times faster than
+    /// Lowercased, accent- and width-free, and without apostrophes (the keyboard types ’, most tags and lyrics have '): searched with a plain `.literal` match, which is many times faster than
     /// `localizedStandardContains` and matches the same way for typing in search.
     var searchFolded: String {
-        folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+        String(String.UnicodeScalarView(folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .unicodeScalars.filter {
+                switch $0 { case "'", "’", "‘", "ʼ", "`", "´": false; default: true }
+            }))
     }
 }
 

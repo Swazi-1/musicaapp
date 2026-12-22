@@ -4,20 +4,16 @@ import SwiftUI
 
 private struct TopSong { let track: Track; let seconds: Double; let plays: Int }
 
-/// Cached derived view of `ListenStats` so opening sheets/dialogs or toggling favorites doesn't re-sort or recompute streaks.
+/// Cached derived view of `ListenStats` so opening sheets/dialogs or toggling favorites doesn't re-sort or recount days.
 private final class StatsCache {
     struct Summary {
         let artists: [(key: String, value: Double)]
-        let artistSongs: [String: Int]
         let artistCover: [String: URL]
         let songs: [TopSong]
         let playedCount: Int
         let week: [Double]
         let average: Double
         let change: Double?
-        let streak: Int
-        let longest: Int
-        let bestDay: (key: String, value: Double)?
     }
 
     private var key: (Double, Int, Int, Date)?
@@ -30,12 +26,10 @@ private final class StatsCache {
         if let k = key, let last, k.0 == s.seconds, k.1 == s.plays, k.2 == s.songs.count, k.3 == today, tracks == lastTracks { return last }
 
         var byName: [String: Track] = [:]
-        var artistSongs: [String: Int] = [:]
         var artistCoverSec: [String: (url: URL, seconds: Double)] = [:]
         for t in tracks {
             byName[t.url.lastPathComponent] = t
             let a = t.artist.isEmpty ? "Unknown Artist" : t.artist
-            artistSongs[a, default: 0] += 1
             let sec = s.songs[t.url.lastPathComponent] ?? 0
             if artistCoverSec[a].map({ sec > $0.seconds }) ?? true { artistCoverSec[a] = (t.url, sec) }
         }
@@ -57,21 +51,14 @@ private final class StatsCache {
         let lastWeek = (7..<14).reduce(0) { $0 + day($1) }
         let tracked = (cal.dateComponents([.day], from: cal.startOfDay(for: s.since), to: today).day ?? 6) + 1
         let avgDays = Double(min(7, max(1, tracked)))
-        let streak = StatsView.streak(s)
-        let longest = max(streak, StatsView.longestStreak(s))
-        let best = s.days.max { $0.value < $1.value }.map { (key: $0.key, value: $0.value) }
         let result = Summary(
             artists: artists,
-            artistSongs: artistSongs,
             artistCover: artistCoverSec.mapValues(\.url),
             songs: Array(all.prefix(5)),
             playedCount: playedCount,
             week: week,
             average: weekTotal / avgDays,
-            change: tracked >= 14 && lastWeek >= 60 ? (weekTotal - lastWeek) / lastWeek : nil,
-            streak: streak,
-            longest: longest,
-            bestDay: best
+            change: tracked >= 14 && lastWeek >= 60 ? (weekTotal - lastWeek) / lastWeek : nil
         )
         key = (s.seconds, s.plays, s.songs.count, today)
         lastTracks = tracks
@@ -80,7 +67,7 @@ private final class StatsCache {
     }
 }
 
-/// Settings → Your Listening. Same look as Settings: a big gradient card on top, then tiles and rounded cards.
+/// Settings → Your Listening. Same look as Settings: a big gradient card on top, then rounded cards.
 struct StatsView: View {
     @Environment(Player.self) private var player
     @State private var confirmReset = false
@@ -106,75 +93,25 @@ struct StatsView: View {
 
     private func content(_ s: ListenStats) -> some View {
         let m = cache.summary(for: s, tracks: player.tracks)
-        func cover(_ artist: String) -> URL? { m.artistCover[artist] }
 
         return VStack(alignment: .leading, spacing: 28) {
-            StatsHero(seconds: s.seconds, since: s.since, week: m.week, average: m.average, change: m.change)
+            StatsHero(seconds: s.seconds, since: s.since, plays: s.plays, songs: m.playedCount, artists: s.artists.count)
 
-            HStack(spacing: 12) {
-                LibraryStat(icon: "play.fill", value: "\(s.plays)", label: s.plays == 1 ? "Play" : "Plays")
-                // Only songs still in the library (deleted songs keep their minutes in the totals, but aren't counted here).
-                LibraryStat(icon: "music.note", value: "\(m.playedCount)", label: m.playedCount == 1 ? "Song" : "Songs")
-                LibraryStat(icon: "music.mic", value: "\(s.artists.count)", label: s.artists.count == 1 ? "Artist" : "Artists")
-            }
+            SettingsGroup("Last 7 Days") { WeekCard(week: m.week, average: m.average, change: m.change) }
 
-            if let top = m.artists.first {
-                SettingsGroup("Top Artist") {
-                    SettingsCard {
-                        TopArtistBall(artist: top.key, seconds: top.value, cover: cover(top.key),
-                                      songs: m.artistSongs[top.key] ?? 0)
-                    }
-                }
-            }
-
-            SettingsGroup("Highlights") {
-                SettingsCard {
-                    StatRow(icon: "flame.fill", colors: [.orange, .red], title: "Day Streak",
-                            subtitle: "Best: \(Self.days(m.longest))", value: Self.days(m.streak))
-                    if let best = m.bestDay {
-                        CardDivider()
-                        StatRow(icon: "trophy.fill", colors: [.yellow, .orange], title: "Best Day",
-                                subtitle: Self.date(fromKey: best.key)?.formatted(date: .abbreviated, time: .omitted) ?? "",
-                                value: Self.time(best.value))
-                    }
-                    CardDivider()
-                    StatRow(icon: "calendar", colors: [.teal, .blue], title: "Days With Music",
-                            subtitle: "Since \(s.since.formatted(date: .abbreviated, time: .omitted))", value: "\(s.days.count)")
-                    CardDivider()
-                    StatRow(icon: "star.fill", colors: [.pink, .purple], title: "Favorites",
-                            subtitle: "Songs you starred", value: "\(player.favorites.count)")
-                }
-            }
-
-            if let top = m.artists.first {
+            if !m.artists.isEmpty {
                 SettingsGroup("Top Artists") {
-                    SettingsCard {
-                        // #1 gets the big spot.
-                        HStack(spacing: 14) {
-                            ArtworkView(url: cover(top.key), size: 64, radius: 32)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Most Listened").font(.caption.weight(.semibold)).foregroundStyle(Color.pulse)
-                                Text(top.key).font(.title3.bold()).lineLimit(1)
-                                Text(Self.time(top.value)).font(.subheadline).foregroundStyle(.secondary)
+                    // Runs to the screen's edges when it scrolls, but starts in line with the cards.
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .top, spacing: 14) {
+                            ForEach(m.artists.indices, id: \.self) { i in
+                                let a = m.artists[i]
+                                ArtistCircle(rank: i + 1, name: a.key, seconds: a.value, cover: m.artistCover[a.key])
                             }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.vertical, 14)
-                        .accessibilityElement(children: .combine)
-                        ForEach(1..<m.artists.count, id: \.self) { i in
-                            let a = m.artists[i]
-                            Divider().padding(.leading, 82)
-                            HStack(spacing: 12) {
-                                RankNumber(i + 1)
-                                ArtworkView(url: cover(a.key), size: 40, radius: 20)
-                                Text(a.key).lineLimit(1)
-                                Spacer(minLength: 8)
-                                Text(Self.time(a.value)).font(.subheadline).foregroundStyle(.secondary)
-                            }
-                            .padding(.vertical, 10)
-                            .accessibilityElement(children: .combine)
                         }
                     }
+                    .contentMargins(.horizontal, 18, for: .scrollContent)
+                    .padding(.horizontal, -18)
                 }
             }
 
@@ -254,8 +191,6 @@ struct StatsView: View {
         return Duration.seconds(sec).formatted(.units(allowed: [.hours, .minutes], width: .abbreviated, maximumUnitCount: 2))
     }
 
-    static func days(_ n: Int) -> String { n == 1 ? "1 day" : "\(n) days" }
-
     /// The line under the trophy case: the next one to chase.
     static func trophyFooter(_ s: ListenStats) -> String {
         guard let next = Trophy.all.first(where: { !$0.unlocked(in: s) }) else {
@@ -283,127 +218,152 @@ struct StatsView: View {
         }
         return n
     }
-
-    /// The longest run of days in a row with music, ever.
-    static func longestStreak(_ s: ListenStats) -> Int {
-        let cal = Calendar.current
-        // Start of day on both sides: where a DST change skips midnight, that day starts at 01:00 and "+1 day" from
-        // it never matched the next day, splitting the run.
-        let all = Set(s.days.keys.compactMap { date(fromKey: $0).map { cal.startOfDay(for: $0) } })
-        var best = 0
-        // Only start counting at the first day of each run.
-        for d in all where !all.contains(cal.date(byAdding: .day, value: -1, to: d).map { cal.startOfDay(for: $0) } ?? d) {
-            var n = 1
-            var x = d
-            while let next = cal.date(byAdding: .day, value: 1, to: x).map({ cal.startOfDay(for: $0) }), all.contains(next) {
-                n += 1
-                x = next
-            }
-            best = max(best, n)
-        }
-        return best
-    }
 }
 
 // MARK: - Pieces
 
-/// Lifetime total and this week's bars on the same pink-to-purple card as Settings' Your Listening.
+/// Lifetime total on the same gradient card as Settings' Your Listening, with the counts along the bottom.
 private struct StatsHero: View {
     let seconds: Double
     let since: Date
-    let week: [Double]
-    let average: Double
-    /// This week compared to last week (0.35 = 35% more), nil until there's a last week to compare to.
-    let change: Double?
+    let plays: Int
+    /// Only songs still in the library (deleted songs keep their minutes in the total, but aren't counted here).
+    let songs: Int
+    let artists: Int
 
     var body: some View {
-        let cal = Calendar.current
-        // Never below 10 min, so a few minutes don't look like a full bar.
-        let top = max(week.max() ?? 0, 600)
         VStack(alignment: .leading, spacing: 4) {
             Label("Lifetime Listening", systemImage: "waveform")
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(.white.opacity(0.95))
             Text(StatsView.big(seconds))
-                .font(.system(size: 44, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
+                .font(.system(size: 50, weight: .bold, design: .rounded))
                 .contentTransition(.numericText())
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
             Text("Since \(since.formatted(date: .abbreviated, time: .omitted))")
                 .font(.footnote.weight(.medium))
-                .foregroundStyle(.white.opacity(0.75))
-
-            HStack(alignment: .bottom, spacing: 0) {
-                ForEach(0..<7, id: \.self) { i in
-                    let d = cal.date(byAdding: .day, value: i - 6, to: .now) ?? .now
-                    VStack(spacing: 6) {
-                        Capsule()
-                            .fill(.white.opacity(i == 6 ? 1 : 0.45))
-                            .frame(width: 16, height: CGFloat(max(6, 90 * week[i] / top)))
-                        Text(d.formatted(.dateTime.weekday(.narrow)))
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.white.opacity(i == 6 ? 1 : 0.7))
-                    }
-                    .frame(maxWidth: .infinity)
-                }
+                .foregroundStyle(.white.opacity(0.9))
+            Rectangle().fill(.white.opacity(0.25)).frame(height: 1).padding(.vertical, 14)
+            HStack(spacing: 0) {
+                count(plays, plays == 1 ? "Play" : "Plays")
+                count(songs, songs == 1 ? "Song" : "Songs")
+                count(artists, artists == 1 ? "Artist" : "Artists")
             }
-            .frame(height: 112, alignment: .bottom)
-            .padding(.top, 14)
-            .accessibilityHidden(true)
-
-            HStack(alignment: .bottom) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Daily Average").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.75))
-                    Text(average < 1 ? "0 min" : StatsView.time(average)).font(.headline).foregroundStyle(.white)
-                }
-                Spacer(minLength: 8)
-                if let change {
-                    Label("\(abs(change).formatted(.percent.precision(.fractionLength(0)))) vs last week",
-                          systemImage: change >= 0 ? "arrow.up.right" : "arrow.down.right")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.white.opacity(0.2), in: .capsule)
-                }
-            }
-            .padding(.top, 12)
         }
+        .foregroundStyle(.white)
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(LinearGradient(colors: [.iconTop, .iconBottom], startPoint: .topLeading, endPoint: .bottomTrailing))
-                .overlay(alignment: .topTrailing) {
-                    Circle().fill(.white.opacity(0.12)).frame(width: 180, height: 180).offset(x: 60, y: -80)
-                }
-                .clipShape(.rect(cornerRadius: 26, style: .continuous))
-        }
+        .background(LinearGradient(colors: [.iconTop, .iconBottom], startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: .rect(cornerRadius: 26, style: .continuous))
         .accessibilityElement(children: .combine)
+    }
+
+    private func count(_ n: Int, _ label: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(n.formatted()).font(.system(.title3, design: .rounded).bold()).lineLimit(1).minimumScaleFactor(0.7)
+            Text(label).font(.caption.weight(.medium)).foregroundStyle(.white.opacity(0.9))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
-/// Icon, title and small print on the left, the number on the right.
-private struct StatRow: View {
-    let icon: String
-    let colors: [Color]
-    let title: String
-    let subtitle: String
-    let value: String
+/// The last 7 days as bars, today on the right. Shows the daily average; tap a day for that day's time, again to go back.
+private struct WeekCard: View {
+    let week: [Double]
+    let average: Double
+    /// This week compared to last week (0.35 = 35% more), nil until there's a last week to compare to.
+    let change: Double?
+    @State private var picked: Int?
+
+    private static let height = 110.0
 
     var body: some View {
-        HStack(spacing: 14) {
-            IconTile(systemImage: icon, colors: colors)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                if !subtitle.isEmpty { Text(subtitle).font(.footnote).foregroundStyle(.secondary) }
+        VStack(spacing: 18) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(picked.map { name($0) } ?? "Daily Average")
+                        .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                    Text(amount(picked.map { week[$0] } ?? average))
+                        .font(.system(.title, design: .rounded).bold())
+                        .contentTransition(.numericText())
+                }
+                Spacer(minLength: 8)
+                if let change { changePill(change) }
             }
-            Spacer(minLength: 8)
-            Text(value).font(.body.weight(.semibold).monospacedDigit())
+            .accessibilityElement(children: .combine)
+            HStack(spacing: 8) {
+                ForEach(0..<7, id: \.self) { i in day(i) }
+            }
         }
-        .padding(.vertical, 12)
-        .accessibilityElement(children: .combine)
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+    }
+
+    private func day(_ i: Int) -> some View {
+        // Never below 10 min, so a few minutes don't look like a full bar.
+        let top = max(week.max() ?? 0, 600)
+        let on = i == (picked ?? 6)
+        return Button {
+            Haptic.select()
+            withAnimation(.snappy(duration: 0.25)) { picked = picked == i ? nil : i }
+        } label: {
+            VStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(week[i] < 1 ? Color.primary.opacity(0.08) : Color.pulse.opacity(on ? 1 : 0.4))
+                    .frame(height: max(8, Self.height * week[i] / top))
+                    .frame(height: Self.height, alignment: .bottom)
+                Text(date(i).formatted(.dateTime.weekday(.narrow)))
+                    .font(.caption.weight(on ? .bold : .medium))
+                    .foregroundStyle(on ? Color.primary : Color.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(name(i)), \(amount(week[i]))")
+    }
+
+    private func changePill(_ change: Double) -> some View {
+        Label("\(abs(change).formatted(.percent.precision(.fractionLength(0)))) vs last week",
+              systemImage: change >= 0 ? "arrow.up.right" : "arrow.down.right")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.07), in: .capsule)
+    }
+
+    private func date(_ i: Int) -> Date { Calendar.current.date(byAdding: .day, value: i - 6, to: .now) ?? .now }
+    private func name(_ i: Int) -> String { i == 6 ? "Today" : i == 5 ? "Yesterday" : date(i).formatted(.dateTime.weekday(.wide)) }
+    private func amount(_ sec: Double) -> String { sec < 1 ? "0 min" : StatsView.time(sec) }
+}
+
+/// One of the top artists: a round cover with its rank, the name and the time.
+private struct ArtistCircle: View {
+    let rank: Int
+    let name: String
+    let seconds: Double
+    let cover: URL?
+
+    var body: some View {
+        VStack(spacing: 2) {
+            ArtworkView(url: cover, size: 92, radius: 46)
+                .overlay(alignment: .bottomTrailing) {
+                    Text("\(rank)")
+                        .font(.system(.footnote, design: .rounded).bold())
+                        .frame(width: 28, height: 28)
+                        .background(Color(.secondarySystemGroupedBackground), in: .circle)
+                        .overlay(Circle().strokeBorder(Color(.systemGroupedBackground), lineWidth: 3))
+                }
+                .padding(.bottom, 6)
+            Text(name).font(.subheadline.weight(.semibold)).minimumScaleFactor(0.8)
+            Text(StatsView.time(seconds)).font(.caption).foregroundStyle(.secondary)
+        }
+        .lineLimit(1)
+        .frame(width: 104)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Number \(rank), \(name), \(StatsView.time(seconds))")
     }
 }
 
@@ -508,7 +468,7 @@ private struct TrophiesCard: View {
                     HStack(spacing: 8) {
                         Text(unlocked ? "Unlocked Trophy" : "Locked Trophy")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(unlocked ? Color.pulse : Color.secondary)
+                            .foregroundStyle(unlocked ? Color.pulseText : Color.secondary)
                         Spacer(minLength: 0)
                         Text("\(unlockedCount) of \(Trophy.all.count)")
                             .font(.caption.weight(.semibold).monospacedDigit())
@@ -620,51 +580,5 @@ private struct TrophyBar: View {
         .frame(height: 8)
         .animation(.easeOut(duration: 0.45), value: fraction)
         .accessibilityHidden(true)
-    }
-}
-
-/// The #1 artist as a big circular cover, with a crown on the ring and the hours underneath.
-private struct TopArtistBall: View {
-    let artist: String
-    let seconds: Double
-    let cover: URL?
-    let songs: Int
-
-    var body: some View {
-        VStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(RadialGradient(colors: [.iconTop.opacity(0.45), .iconBottom.opacity(0.22), .clear],
-                                         center: .center, startRadius: 55, endRadius: 112))
-                    .frame(width: 224, height: 224)
-                Circle()
-                    .fill(LinearGradient(colors: [.iconTop, .iconBottom],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .frame(width: 164, height: 164)
-                ArtworkView(url: cover, size: 152, radius: 76)
-                    .shadow(color: .black.opacity(0.25), radius: 10, y: 6)
-            }
-            .overlay(alignment: .topTrailing) {
-                Image(systemName: "crown.fill")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
-                    .background(LinearGradient(colors: [.yellow, .orange],
-                                               startPoint: .topLeading, endPoint: .bottomTrailing), in: .circle)
-                    .overlay(Circle().strokeBorder(Color(.secondarySystemGroupedBackground), lineWidth: 3))
-                    .rotationEffect(.degrees(12))
-                    .offset(x: -8, y: 10)
-                    .accessibilityHidden(true)
-            }
-            VStack(spacing: 3) {
-                Text("Most Listened").font(.caption.weight(.semibold)).foregroundStyle(Color.pulse)
-                Text(artist).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.7)
-                Text("\(StatsView.time(seconds)) · \(songs == 1 ? "1 song" : "\(songs) songs")")
-                    .font(.subheadline).foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 22)
-        .accessibilityElement(children: .combine)
     }
 }
