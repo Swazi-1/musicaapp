@@ -1,3 +1,14 @@
+Pulse 4.0.12 (build 56): new app icon
+
+- The icon is now a music note: white on Claude Code's orange in Light Mode, orange on black in Dark Mode. iOS switches it
+  with the Home Screen's icon style.
+- The small logo at the bottom of Settings matches.
+
+Files: AppIcon.icon, AppLogo.imageset, project.yml.
+Version: 4.0.11 (55) -> 4.0.12 (56). Everything from 4.0.7 to 4.0.11 is included:
+
+----------------------------------------
+
 Pulse 4.0.11 (build 55): easier to read
 
 - The orange cards (Your Listening, Listening Stats, Storage) and song placeholders now fade from Claude Code's orange to a
