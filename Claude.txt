@@ -5,7 +5,7 @@ Pulse 4.0.11 (build 55): easier to read
 - Small orange text (like the crossfade seconds) is a little darker in Light Mode.
 - Last 7 Days: the other days' bars are stronger. Top Artists: long names shrink a bit before they're cut off.
 
-- Built with Xcode 26 instead of 27 (GitHub had no Xcode 27 Macs free). Pulse then uses the classic Lock Screen controls, so
+- Built with Xcode 26 instead of 27 on an Intel Mac (GitHub had no Apple-chip Macs free). Pulse then uses the classic Lock Screen controls, so
   the iOS 27 Favorite star isn't there. To get it back, set runs-on to xcode-27 in .github/workflows/build.yml.
 
 Files: App.swift, Settings.swift, Stats.swift, project.yml, build.yml.
