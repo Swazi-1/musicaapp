@@ -1,0 +1,14 @@
+name: Icon preview
+on: push
+jobs:
+  icon:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          T="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
+          for v in Sources v2; do for r in Default Dark; do
+            "$T" $v/AppIcon.icon --export-image --output-file $v-$r.png --platform iOS --rendition $r --width 512 --height 512 --scale 1 || echo "FAILED $v $r"
+            echo "PNG $v-$r $(base64 -i $v-$r.png | tr -d '\n')"
+          done; done
