@@ -18,7 +18,7 @@ final class NowPlayingBridge: MediaSessionRepresentable {
     }
 
     var content: (any MediaContentRepresentable)? {
-        guard !player.nowPlayingHidden, let t = player.current else { return nil }
+        guard !player.staysClosed, let t = player.current else { return nil }
         let url = t.url
         return MusicContent(
             id: url.lastPathComponent,
@@ -38,7 +38,7 @@ final class NowPlayingBridge: MediaSessionRepresentable {
     }
 
     var playbackSnapshot: MediaPlaybackSnapshot? {
-        guard !player.nowPlayingHidden, player.current != nil else { return nil }
+        guard !player.staysClosed, player.current != nil else { return nil }
         // Read so a seek (and every song start) sends a fresh position; `time` itself isn't observed.
         _ = player.seekCount
         return MediaPlaybackSnapshot(state: player.isPlaying ? .playing(rate: 1.0) : .paused,

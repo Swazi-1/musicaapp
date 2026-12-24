@@ -482,8 +482,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// iOS 27: the Now Playing framework runs the Lock Screen (with a Favorite control). Kept as AnyObject so this
     /// file still builds without iOS 27 types; nil = the classic MPNowPlayingInfoCenter code below is in charge.
     @ObservationIgnored private var nowPlayingBridge: AnyObject?
-    /// "Hide When Paused": the song is off the Lock Screen and Control Center for now.
-    private(set) var nowPlayingHidden = false
+    /// False while iOS has only woken Pulse in the background (Play in Control Center after it was closed).
+    private var opened = false
     /// Set through `show(_:)`, which also sets the colors made from it.
     private(set) var art: UIImage?
     /// Part of the cover's id for iOS 27, which caches covers by id. New at every launch and bumped when the playing song's
@@ -1759,13 +1759,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     func remoteResume(_ on: Bool?) {
         if on == nil, UserDefaults.standard.bool(forKey: "blockHeadphonePlay"), !Self.onSpeaker { return }
         let play = on ?? !(audio?.isPlaying ?? false)
-        if play, staysHidden { return }
+        if play, staysClosed { return }
         resume(play)
     }
 
     /// Next / previous from outside the app.
     func remoteSkip(forward: Bool) {
-        guard !staysHidden else { return }
+        guard !staysClosed else { return }
         if forward { next() } else { prev() }
     }
 
@@ -2076,7 +2076,6 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// Called when Pulse returns to the foreground while already playing (e.g. resumed from AirPods in the background).
     func ensureNowPlayingClaimed() {
-        updateNowPlaying()
         if isPlaying { claimNowPlaying() }
     }
 
@@ -2106,27 +2105,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         Haptic.success()
     }
 
-    /// Takes the song off the Lock Screen and Control Center, and hands the audio back so iOS lets go of it.
-    private func hideNowPlaying() {
-        nowPlayingHidden = true
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        releaseSession()
-    }
+    /// "Hide When Closed" (its key is still the switch's old name, so it stays on).
+    private static var hidesWhenClosed: Bool { UserDefaults.standard.bool(forKey: "hideWhenPaused") }
 
-    private static var hidesWhenPaused: Bool { UserDefaults.standard.bool(forKey: "hideWhenPaused") }
+    /// Closed, and only woken by iOS: no song is shown and nothing outside the app starts one until Pulse is opened.
+    var staysClosed: Bool { !opened && Self.hidesWhenClosed }
 
-    /// "Hide When Paused" while paused in the background, or woken there by iOS after being closed: no song is shown and
-    /// nothing outside the app starts one. Not during a call: the music may carry on after it.
-    private var staysHidden: Bool {
-        Self.hidesWhenPaused && audio?.isPlaying != true && !resumeAfterInterruption
-            && UIApplication.shared.applicationState == .background
-    }
-
+    /// A pause keeps the song, cover and time here, with the rate at 0: without them the Lock Screen player goes blank.
     private func updateNowPlaying() {
-        if staysHidden { return hideNowPlaying() }
-        if nowPlayingHidden { nowPlayingHidden = false }
         // The iOS 27 framework updates the Lock Screen by itself.
-        guard nowPlayingBridge == nil, let t = current, let a = audio else { return }
+        guard nowPlayingBridge == nil, !staysClosed, let t = current, let a = audio else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: t.title,
             MPMediaItemPropertyArtist: t.artist,
@@ -2164,16 +2152,21 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func observeSession() {
         let nc = NotificationCenter.default
-        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateNowPlaying() }
+        nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.opened else { return }
+                self.opened = true
+                self.updateNowPlaying()
+            }
         }
         // Swiped away while running: the last chance to clear the song.
         nc.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, Self.hidesWhenPaused else { return }
+                guard let self, Self.hidesWhenClosed else { return }
                 self.saveState()
                 self.audio?.stop()
-                self.hideNowPlaying()
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                self.releaseSession()
             }
         }
         // Calls, alarms, Siri: show paused, and pick back up if iOS says we should.

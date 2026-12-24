@@ -16,7 +16,7 @@ struct SettingsView: View {
     @AppStorage("alwaysShuffle") private var alwaysShuffle = false
     @AppStorage("crossfade") private var crossfade = 0.0
     @AppStorage("blockHeadphonePlay") private var blockHeadphonePlay = false
-    @AppStorage("hideWhenPaused") private var hideWhenPaused = false
+    @AppStorage("hideWhenPaused") private var hideWhenClosed = false
     @AppStorage("haptics") private var haptics = true
     @AppStorage("coverColor") private var coverColor = true
     @AppStorage("livingBackground") private var living = true
@@ -44,9 +44,9 @@ struct SettingsView: View {
                             SettingsToggle(icon: "airpods.pro", colors: [.blue, .indigo], title: "Block AirPods Press",
                                            subtitle: "One press does nothing: no play, no pause", isOn: $blockHeadphonePlay)
                             CardDivider()
-                            SettingsToggle(icon: "eye.slash.fill", colors: [.gray, .black], title: "Hide When Paused",
-                                           subtitle: "No song in Control Center once Pulse is closed or paused in the background",
-                                           isOn: $hideWhenPaused)
+                            SettingsToggle(icon: "eye.slash.fill", colors: [.gray, .black], title: "Hide When Closed",
+                                           subtitle: "No song in Control Center once Pulse is closed",
+                                           isOn: $hideWhenClosed)
                         }
                     }
 

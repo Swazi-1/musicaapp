@@ -1,3 +1,14 @@
+Pulse 4.0.17 (build 61): the Lock Screen player no longer goes blank on pause
+
+- Hide When Paused cleared the song and turned the audio session off on every pause in the background. A pause now keeps
+  title, cover and time, and Play works from there.
+- The switch is now Hide When Closed: it only acts when Pulse is closed, and still stops iOS from starting music then.
+
+Files: Player.swift, NowPlayingBridge.swift, Settings.swift, project.yml.
+Version: 4.0.16 (60) -> 4.0.17 (61). Everything from 4.0.7 to 4.0.16 is included:
+
+----------------------------------------
+
 Pulse 4.0.16 (build 60): Lock Screen and Control Center buttons work again
 
 - Block AirPods Press also blocked Play and Pause on the Lock Screen and in Control Center (4.0.15). Now it only ignores
