@@ -1756,17 +1756,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// "Block AirPods Press": true for a press on Bluetooth headphones, never for the Lock Screen or Control Center.
     /// Both send the same commands, but iOS notes the sender in the event: Bluetooth's "AVRCP" service or the headphones'
-    /// address. The last one is kept for Settings, to see what iOS sent if a press ever gets through.
+    /// address.
     nonisolated private static func isBlockedPress(_ event: MPRemoteCommandEvent) -> Bool {
-        let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: "blockHeadphonePlay") else { return false }
+        guard UserDefaults.standard.bool(forKey: "blockHeadphonePlay") else { return false }
         let key = "mediaRemoteOptions"
         let options = event.responds(to: NSSelectorFromString(key)) ? event.value(forKey: key) : nil
-        let sender = "\(event) \(String(describing: options))"
-            .replacingOccurrences(of: "([0-9A-F]{2}[:-]){5}[0-9A-F]{2}", with: "AVRCP device",
-                                  options: [.regularExpression, .caseInsensitive])
-        defaults.set(sender, forKey: "lastRemotePress")
-        return sender.localizedCaseInsensitiveContains("avrcp")
+        return "\(event) \(String(describing: options))"
+            .range(of: "avrcp|([0-9a-f]{2}[:-]){5}[0-9a-f]{2}", options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// Play / pause from outside the app. nil = toggle.
@@ -2155,7 +2151,12 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         let playPause: [(MPRemoteCommand, Bool?)] = [(c.playCommand, true), (c.pauseCommand, false), (c.togglePlayPauseCommand, nil)]
         for (command, on) in playPause {
             command.addTarget { [weak self] e in
-                if !Player.isBlockedPress(e) { Task { @MainActor in self?.remoteResume(on) } }
+                if Player.isBlockedPress(e) {
+                    // Failed, not success: iOS would flip its play / pause button although nothing changed.
+                    Task { @MainActor in self?.updateNowPlaying() }
+                    return .commandFailed
+                }
+                Task { @MainActor in self?.remoteResume(on) }
                 return .success
             }
         }

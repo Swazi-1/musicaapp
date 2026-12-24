@@ -1,3 +1,14 @@
+Pulse 4.0.19 (build 63): a blocked AirPods press no longer flips the play button
+
+- Pulse told iOS a blocked press had worked, so the button on the Lock Screen and in Control Center could switch although
+  the music didn't change. It now reports the press as not done and sends the real state again.
+- Settings: the Last press line is gone, and the two new descriptions fit on one line.
+
+Files: Player.swift, Settings.swift, project.yml.
+Version: 4.0.18 (62) -> 4.0.19 (63). Everything from 4.0.7 to 4.0.18 is included:
+
+----------------------------------------
+
 Pulse 4.0.18 (build 62): Block AirPods Press tells AirPods from the Lock Screen
 
 - AirPods send the same Play and Pause as the Lock Screen and Control Center. Pulse now checks who sent the command: a
