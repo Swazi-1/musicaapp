@@ -1754,10 +1754,23 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     func toggle() { resume(!(audio?.isPlaying ?? false)) }
 
-    /// Play / pause from outside the app. iOS doesn't say where it came from, but on-screen buttons ask for play or pause,
-    /// while a headphone press usually asks to toggle (nil): "Block AirPods Press" only ignores that one.
+    /// "Block AirPods Press": true for a press on Bluetooth headphones, never for the Lock Screen or Control Center.
+    /// Both send the same commands, but iOS notes the sender in the event: Bluetooth's "AVRCP" service or the headphones'
+    /// address. The last one is kept for Settings, to see what iOS sent if a press ever gets through.
+    nonisolated private static func isBlockedPress(_ event: MPRemoteCommandEvent) -> Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "blockHeadphonePlay") else { return false }
+        let key = "mediaRemoteOptions"
+        let options = event.responds(to: NSSelectorFromString(key)) ? event.value(forKey: key) : nil
+        let sender = "\(event) \(String(describing: options))"
+            .replacingOccurrences(of: "([0-9A-F]{2}[:-]){5}[0-9A-F]{2}", with: "AVRCP device",
+                                  options: [.regularExpression, .caseInsensitive])
+        defaults.set(sender, forKey: "lastRemotePress")
+        return sender.localizedCaseInsensitiveContains("avrcp")
+    }
+
+    /// Play / pause from outside the app. nil = toggle.
     func remoteResume(_ on: Bool?) {
-        if on == nil, UserDefaults.standard.bool(forKey: "blockHeadphonePlay"), !Self.onSpeaker { return }
         let play = on ?? !(audio?.isPlaying ?? false)
         if play, staysClosed { return }
         resume(play)
@@ -2066,7 +2079,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func useModernNowPlaying() {
         #if canImport(NowPlaying)
-        if #available(iOS 27.0, *) {
+        // Its commands don't say who sent them, which "Block AirPods Press" needs.
+        if #available(iOS 27.0, *), !UserDefaults.standard.bool(forKey: "blockHeadphonePlay") {
             nowPlayingBridge = NowPlayingBridge(player: self)
             return
         }
@@ -2138,9 +2152,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         c.nextTrackCommand.removeTarget(nil)
         c.previousTrackCommand.removeTarget(nil)
         c.changePlaybackPositionCommand.removeTarget(nil)
-        c.playCommand.addTarget { [weak self] _ in Task { @MainActor in self?.remoteResume(true) }; return .success }
-        c.pauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.remoteResume(false) }; return .success }
-        c.togglePlayPauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.remoteResume(nil) }; return .success }
+        let playPause: [(MPRemoteCommand, Bool?)] = [(c.playCommand, true), (c.pauseCommand, false), (c.togglePlayPauseCommand, nil)]
+        for (command, on) in playPause {
+            command.addTarget { [weak self] e in
+                if !Player.isBlockedPress(e) { Task { @MainActor in self?.remoteResume(on) } }
+                return .success
+            }
+        }
         c.nextTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.remoteSkip(forward: true) }; return .success }
         c.previousTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.remoteSkip(forward: false) }; return .success }
         c.changePlaybackPositionCommand.addTarget { [weak self] e in

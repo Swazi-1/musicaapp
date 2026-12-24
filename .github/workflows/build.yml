@@ -6,7 +6,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     # A hung build can't burn hours, and a newer push cancels the older build of the same branch.
     timeout-minutes: 30
     concurrency:

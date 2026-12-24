@@ -1,3 +1,15 @@
+Pulse 4.0.18 (build 62): Block AirPods Press tells AirPods from the Lock Screen
+
+- AirPods send the same Play and Pause as the Lock Screen and Control Center. Pulse now checks who sent the command: a
+  press on Bluetooth headphones does nothing, the buttons on the screen work.
+- Built on an Apple-chip Mac again (macos-26): much faster. If none is free, set runs-on back to macos-26-intel.
+- Settings shows what iOS sent for the last press while the switch is on, in case one gets through.
+
+Files: Player.swift, Settings.swift, project.yml, build.yml.
+Version: 4.0.17 (61) -> 4.0.18 (62). Everything from 4.0.7 to 4.0.17 is included:
+
+----------------------------------------
+
 Pulse 4.0.17 (build 61): the Lock Screen player no longer goes blank on pause
 
 - Hide When Paused cleared the song and turned the audio session off on every pause in the background. A pause now keeps
