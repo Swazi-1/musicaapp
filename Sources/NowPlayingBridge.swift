@@ -51,8 +51,8 @@ final class NowPlayingBridge: MediaSessionRepresentable {
             .play { await self.player.remoteResume(true) },
             .pause { await self.player.remoteResume(false) },
             .togglePlayPause { await self.player.remoteResume(nil) },
-            .next { await self.player.next() },
-            .previous { await self.player.prev() },
+            .next { await self.player.remoteSkip(forward: true) },
+            .previous { await self.player.remoteSkip(forward: false) },
             .seekToPosition { time in await self.player.seek(time) },
             // Apple Music's favorite: positive = starred. Changing it here stars/unstars the song in Pulse too.
             .feedback(title: "Favorite", shortTitle: "Favorite", status: fav ? .positive : .neutral) { status in

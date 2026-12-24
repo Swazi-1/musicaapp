@@ -1,3 +1,15 @@
+Pulse 4.0.15 (build 59): one AirPods press does nothing
+
+- Block AirPods Play is now Block AirPods Press: one press no longer pauses music either. While headphones are connected,
+  Play and Pause on the Lock Screen and in Control Center do nothing too. The buttons inside the app always work.
+- With Hide When Paused on, Play and skip in Control Center, on the Lock Screen and on headphones no longer start music
+  while Pulse is closed, or paused in the background. iOS used to wake Pulse up and the song started.
+
+Files: Player.swift, NowPlayingBridge.swift, Settings.swift, project.yml.
+Version: 4.0.14 (58) -> 4.0.15 (59). Everything from 4.0.7 to 4.0.14 is included:
+
+----------------------------------------
+
 Pulse 4.0.14 (build 58): Hide When Paused
 
 - New switch in Settings > Playback (off by default): the song leaves Control Center and the Lock Screen when Pulse is

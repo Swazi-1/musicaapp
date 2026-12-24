@@ -41,8 +41,8 @@ struct SettingsView: View {
                             CardDivider()
                             CrossfadeControl(seconds: $crossfade)
                             CardDivider()
-                            SettingsToggle(icon: "airpods.pro", colors: [.blue, .indigo], title: "Block AirPods Play",
-                                           subtitle: "A press can pause music, but not start it", isOn: $blockHeadphonePlay)
+                            SettingsToggle(icon: "airpods.pro", colors: [.blue, .indigo], title: "Block AirPods Press",
+                                           subtitle: "One press does nothing: no play, no pause", isOn: $blockHeadphonePlay)
                             CardDivider()
                             SettingsToggle(icon: "eye.slash.fill", colors: [.gray, .black], title: "Hide When Paused",
                                            subtitle: "No song in Control Center once Pulse is closed or paused in the background",
