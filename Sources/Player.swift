@@ -1754,13 +1754,13 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     func toggle() { resume(!(audio?.isPlaying ?? false)) }
 
-    /// Play / pause from outside the app (AirPods, Lock Screen, Control Center); iOS doesn't say which. nil = toggle.
-    /// With "Block AirPods Press" on, these do nothing while headphones are connected.
+    /// Play / pause from outside the app. iOS doesn't say where it came from, but on-screen buttons ask for play or pause,
+    /// while a headphone press usually asks to toggle (nil): "Block AirPods Press" only ignores that one.
     func remoteResume(_ on: Bool?) {
-        if UserDefaults.standard.bool(forKey: "blockHeadphonePlay"), !Self.onSpeaker { return }
-        let on = on ?? !(audio?.isPlaying ?? false)
-        if on, staysHidden { return }
-        resume(on)
+        if on == nil, UserDefaults.standard.bool(forKey: "blockHeadphonePlay"), !Self.onSpeaker { return }
+        let play = on ?? !(audio?.isPlaying ?? false)
+        if play, staysHidden { return }
+        resume(play)
     }
 
     /// Next / previous from outside the app.
