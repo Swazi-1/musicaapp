@@ -1328,7 +1328,11 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// `ready` is a gapless player that's already running the song.
     @discardableResult
     private func start(_ t: Track, autoplay: Bool = true, at position: TimeInterval = 0, ready: AVAudioPlayer? = nil) -> Bool {
-        if ready == nil { discardPreload(); endFade() }
+        if ready == nil {
+            discardPreload()
+            fadeAway(fadingOut)
+            fadingOut = nil
+        }
         guard let a = ready ?? (try? AVAudioPlayer(contentsOf: t.url)) else {
             isPlaying = audio?.isPlaying ?? false
             updateNowPlaying()
@@ -1342,7 +1346,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             listenedThisSong = 0
         }
         resumedListening = nil
-        if audio !== a, audio !== fadingOut { audio?.stop() }
+        if audio !== a, audio !== fadingOut { fadeAway(audio) }
         a.delegate = self
         // No prepareToPlay(): it turns on the audio session, which would stop other apps' music
         // just from opening Pulse. play() prepares by itself.
@@ -1350,7 +1354,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             if position > 0, position < a.duration { a.currentTime = position }
             if autoplay {
                 try? AVAudioSession.sharedInstance().setActive(true)
+                a.volume = 0
                 a.play()
+                a.setVolume(1, fadeDuration: 0.03)
             }
         }
         if current?.url != t.url {
@@ -1475,6 +1481,18 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             self.endFade()
         }
         adopt(t, p)
+    }
+
+    /// Ends a song that's being skipped with a very short fade: a stop in the middle of the sound crackles.
+    private func fadeAway(_ p: AVAudioPlayer?) {
+        guard let p else { return }
+        p.delegate = nil
+        guard p.isPlaying else { return p.stop() }
+        p.setVolume(0, fadeDuration: 0.08)
+        Task {
+            try? await Task.sleep(for: .milliseconds(150))
+            p.stop()
+        }
     }
 
     private func endFade() {
@@ -1806,13 +1824,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// `restart: false` always goes to the previous song (mini player swipe), like Apple Music.
     func prev(restart: Bool = true) {
-        if restart, time > 3 {
-            // Starting over is a new listen: played through again, it counts as another play.
-            logListening()
-            listenedThisSong = 0
-            seek(0)
-            return
-        }
+        // Starting over is a new listen, and a new start: jumping back inside the playing song crackles.
+        if restart, time > 3, let t = current, start(t, autoplay: isPlaying) { return }
         // Coming back from a queued song returns to the song the list was on.
         if let a = anchor, current != a, start(a) { return }
         // First song with repeat off: back to its start, instead of jumping to the end of the list.

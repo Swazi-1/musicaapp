@@ -1,3 +1,13 @@
+Pulse 4.0.20 (build 64): no more crackle when skipping
+
+- Next, Back and tapping another song cut the old one off in the middle of the sound, which crackled. It now fades out in
+  under a tenth of a second while the new song starts.
+
+Files: Player.swift, project.yml.
+Version: 4.0.19 (63) -> 4.0.20 (64). Everything from 4.0.7 to 4.0.19 is included:
+
+----------------------------------------
+
 Pulse 4.0.19 (build 63): a blocked AirPods press no longer flips the play button
 
 - Pulse told iOS a blocked press had worked, so the button on the Lock Screen and in Control Center could switch although
