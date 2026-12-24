@@ -15,6 +15,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("alwaysShuffle") private var alwaysShuffle = false
     @AppStorage("crossfade") private var crossfade = 0.0
+    @AppStorage("blockHeadphonePlay") private var blockHeadphonePlay = false
+    @AppStorage("hideWhenPaused") private var hideWhenPaused = false
     @AppStorage("haptics") private var haptics = true
     @AppStorage("coverColor") private var coverColor = true
     @AppStorage("livingBackground") private var living = true
@@ -38,6 +40,13 @@ struct SettingsView: View {
                                            subtitle: "Every song you tap plays shuffled", isOn: $alwaysShuffle)
                             CardDivider()
                             CrossfadeControl(seconds: $crossfade)
+                            CardDivider()
+                            SettingsToggle(icon: "airpods.pro", colors: [.blue, .indigo], title: "Block AirPods Play",
+                                           subtitle: "A press can pause music, but not start it", isOn: $blockHeadphonePlay)
+                            CardDivider()
+                            SettingsToggle(icon: "eye.slash.fill", colors: [.gray, .black], title: "Hide When Paused",
+                                           subtitle: "No song in Control Center once Pulse is closed or paused in the background",
+                                           isOn: $hideWhenPaused)
                         }
                     }
 

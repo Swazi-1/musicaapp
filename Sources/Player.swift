@@ -482,6 +482,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// iOS 27: the Now Playing framework runs the Lock Screen (with a Favorite control). Kept as AnyObject so this
     /// file still builds without iOS 27 types; nil = the classic MPNowPlayingInfoCenter code below is in charge.
     @ObservationIgnored private var nowPlayingBridge: AnyObject?
+    /// "Hide When Paused": the song is off the Lock Screen and Control Center for now.
+    private(set) var nowPlayingHidden = false
     /// Set through `show(_:)`, which also sets the colors made from it.
     private(set) var art: UIImage?
     /// Part of the cover's id for iOS 27, which caches covers by id. New at every launch and bumped when the playing song's
@@ -1752,6 +1754,14 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     func toggle() { resume(!(audio?.isPlaying ?? false)) }
 
+    /// Play / pause from outside the app (AirPods, Lock Screen, Control Center); iOS doesn't say which. nil = toggle.
+    /// With "Block AirPods Play" on, these can only pause while headphones are connected.
+    func remoteResume(_ on: Bool?) {
+        let on = on ?? !(audio?.isPlaying ?? false)
+        if on, UserDefaults.standard.bool(forKey: "blockHeadphonePlay"), !Self.onSpeaker { return }
+        resume(on)
+    }
+
     /// Next button, lock screen, mini player swipe. Past the last song with repeat off it stops there, like the song ending
     /// (it used to wrap round to the first song).
     func next() { if !advance() { endOfList() } }
@@ -2059,6 +2069,7 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     /// Called when Pulse returns to the foreground while already playing (e.g. resumed from AirPods in the background).
     func ensureNowPlayingClaimed() {
+        updateNowPlaying()
         if isPlaying { claimNowPlaying() }
     }
 
@@ -2088,7 +2099,20 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         Haptic.success()
     }
 
+    /// Takes the song off the Lock Screen and Control Center, and hands the audio back so iOS lets go of it.
+    private func hideNowPlaying() {
+        nowPlayingHidden = true
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        releaseSession()
+    }
+
+    private static var hidesWhenPaused: Bool { UserDefaults.standard.bool(forKey: "hideWhenPaused") }
+
     private func updateNowPlaying() {
+        // Paused in the background. Not during a call: the music may carry on after it.
+        if Self.hidesWhenPaused, audio?.isPlaying != true, !resumeAfterInterruption,
+           UIApplication.shared.applicationState == .background { return hideNowPlaying() }
+        if nowPlayingHidden { nowPlayingHidden = false }
         // The iOS 27 framework updates the Lock Screen by itself.
         guard nowPlayingBridge == nil, let t = current, let a = audio else { return }
         var info: [String: Any] = [
@@ -2114,9 +2138,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         c.nextTrackCommand.removeTarget(nil)
         c.previousTrackCommand.removeTarget(nil)
         c.changePlaybackPositionCommand.removeTarget(nil)
-        c.playCommand.addTarget { [weak self] _ in Task { @MainActor in self?.resume(true) }; return .success }
-        c.pauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.resume(false) }; return .success }
-        c.togglePlayPauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.toggle() }; return .success }
+        c.playCommand.addTarget { [weak self] _ in Task { @MainActor in self?.remoteResume(true) }; return .success }
+        c.pauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.remoteResume(false) }; return .success }
+        c.togglePlayPauseCommand.addTarget { [weak self] _ in Task { @MainActor in self?.remoteResume(nil) }; return .success }
         c.nextTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.next() }; return .success }
         c.previousTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.prev() }; return .success }
         c.changePlaybackPositionCommand.addTarget { [weak self] e in
@@ -2128,6 +2152,18 @@ final class Player: NSObject, AVAudioPlayerDelegate {
 
     private func observeSession() {
         let nc = NotificationCenter.default
+        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateNowPlaying() }
+        }
+        // Swiped away while running: the last chance to clear the song.
+        nc.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, Self.hidesWhenPaused else { return }
+                self.saveState()
+                self.audio?.stop()
+                self.hideNowPlaying()
+            }
+        }
         // Calls, alarms, Siri: show paused, and pick back up if iOS says we should.
         nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             let began = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue

@@ -1,3 +1,24 @@
+Pulse 4.0.14 (build 58): Hide When Paused
+
+- New switch in Settings > Playback (off by default): the song leaves Control Center and the Lock Screen when Pulse is
+  closed, or paused in the background. It comes back when you open Pulse or music plays.
+
+Files: Player.swift, NowPlayingBridge.swift, Settings.swift, project.yml.
+Version: 4.0.13 (57) -> 4.0.14 (58). Everything from 4.0.7 to 4.0.13 is included:
+
+----------------------------------------
+
+Pulse 4.0.13 (build 57): Block AirPods Play
+
+- New switch in Settings > Playback (off by default): a press on the AirPods can pause music, but not start it.
+- While headphones are connected, Play on the Lock Screen and in Control Center is blocked too: iOS doesn't tell apps
+  where a press came from. Play inside the app always works.
+
+Files: Player.swift, NowPlayingBridge.swift, Settings.swift, project.yml.
+Version: 4.0.12 (56) -> 4.0.13 (57). Everything from 4.0.7 to 4.0.12 is included:
+
+----------------------------------------
+
 Pulse 4.0.12 (build 56): new app icon
 
 - The icon is now a music note: white on Claude Code's orange in Light Mode, orange on black in Dark Mode. iOS switches it

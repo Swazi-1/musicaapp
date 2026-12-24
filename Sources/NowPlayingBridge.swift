@@ -18,7 +18,7 @@ final class NowPlayingBridge: MediaSessionRepresentable {
     }
 
     var content: (any MediaContentRepresentable)? {
-        guard let t = player.current else { return nil }
+        guard !player.nowPlayingHidden, let t = player.current else { return nil }
         let url = t.url
         return MusicContent(
             id: url.lastPathComponent,
@@ -38,7 +38,7 @@ final class NowPlayingBridge: MediaSessionRepresentable {
     }
 
     var playbackSnapshot: MediaPlaybackSnapshot? {
-        guard player.current != nil else { return nil }
+        guard !player.nowPlayingHidden, player.current != nil else { return nil }
         // Read so a seek (and every song start) sends a fresh position; `time` itself isn't observed.
         _ = player.seekCount
         return MediaPlaybackSnapshot(state: player.isPlaying ? .playing(rate: 1.0) : .paused,
@@ -48,9 +48,9 @@ final class NowPlayingBridge: MediaSessionRepresentable {
     var commands: [MediaCommand] {
         let fav = player.current.map { player.isFavorite($0) } ?? false
         return [
-            .play { await self.player.resume(true) },
-            .pause { await self.player.resume(false) },
-            .togglePlayPause { await self.player.toggle() },
+            .play { await self.player.remoteResume(true) },
+            .pause { await self.player.remoteResume(false) },
+            .togglePlayPause { await self.player.remoteResume(nil) },
             .next { await self.player.next() },
             .previous { await self.player.prev() },
             .seekToPosition { time in await self.player.seek(time) },
