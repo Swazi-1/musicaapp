@@ -1,3 +1,26 @@
+Pulse 4.0.22 (build 66): export and import listening stats again
+
+- Export Stats and Import Stats are back (gone since 4.0.1). They're now in Listening Stats, right above Reset.
+- Import can add to your stats or replace them, and also shows on a new iPhone without any listening yet. Files exported
+  by older versions still work.
+
+Files: Stats.swift, Player.swift, Settings.swift, README.md, project.yml.
+Version: 4.0.21 (65) -> 4.0.22 (66). Everything from 4.0.7 to 4.0.21 is included:
+
+----------------------------------------
+
+Pulse 4.0.21 (build 65): four small fixes
+
+- Timed lyrics with an [offset:…] tag are no longer early or late.
+- Tapping a song that won't open no longer costs the playing song its gapless or crossfade ending.
+- Tapping a song in Playing Next keeps the queued songs above it: they play after it.
+- If a song's file can't be deleted, the song keeps its stats, favorite and lyrics, and Pulse says so.
+
+Files: Player.swift, Lyrics.swift, App.swift, project.yml.
+Version: 4.0.20 (64) -> 4.0.21 (65). Everything from 4.0.7 to 4.0.20 is included:
+
+----------------------------------------
+
 Pulse 4.0.20 (build 64): no more crackle when skipping
 
 - Next, Back and tapping another song cut the old one off in the middle of the sound, which crackled. It now fades out in

@@ -107,6 +107,9 @@ struct ListenStats: Codable, Sendable {
         try? FileManager.default.removeItem(at: backup)
     }
 
+    /// Import → Replace: the user chose these numbers over the unreadable file, so they may be saved.
+    static func allowSaving() { blocked = false }
+
     func save() {
         guard !Self.blocked, let d = try? JSONEncoder().encode(self) else { return }
         try? FileManager.default.createDirectory(at: Self.file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -138,6 +141,46 @@ struct ListenStats: Codable, Sendable {
             hours[String(cal.component(.hour, from: cursor)), default: 0] += chunk
             cursor = chunkEnd
         }
+    }
+
+    /// Adds another set of stats on top of this one (Import → Add).
+    mutating func merge(_ o: ListenStats) {
+        since = min(since, o.since)
+        seconds += o.seconds
+        plays += o.plays
+        artists.merge(o.artists, uniquingKeysWith: +)
+        songs.merge(o.songs, uniquingKeysWith: +)
+        songPlays.merge(o.songPlays, uniquingKeysWith: +)
+        days.merge(o.days, uniquingKeysWith: +)
+        firstPlayed.merge(o.firstPlayed, uniquingKeysWith: min)
+        lastPlayed.merge(o.lastPlayed, uniquingKeysWith: max)
+        hours.merge(o.hours, uniquingKeysWith: +)
+        for (k, v) in o.months { months[k, default: Period()].merge(v) }
+        if let a = o.monthsSince { monthsSince = min(monthsSince ?? a, a) }
+    }
+
+    /// Readable JSON file for Export. nil if it couldn't be made, so an empty file is never saved as a backup.
+    func exported() -> Data? {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        e.dateEncodingStrategy = .iso8601
+        return try? e.encode(self)
+    }
+
+    /// nil if the file isn't a stats export. Every field is optional when decoding, so any JSON object would pass as
+    /// empty stats: the two totals every export has must be there, with believable numbers.
+    static func imported(from data: Data) -> ListenStats? {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              object["seconds"] != nil, object["plays"] != nil else { return nil }
+        let iso = JSONDecoder()
+        iso.dateDecodingStrategy = .iso8601
+        guard let s = (try? iso.decode(ListenStats.self, from: data)) ?? (try? JSONDecoder().decode(ListenStats.self, from: data))
+        else { return nil }
+        func sane(_ v: Double) -> Bool { v >= 0 && v <= 1e10 }
+        guard sane(s.seconds), sane(Double(s.plays)),
+              s.artists.values.allSatisfy(sane), s.songs.values.allSatisfy(sane), s.days.values.allSatisfy(sane),
+              s.songPlays.values.allSatisfy({ sane(Double($0)) }) else { return nil }
+        return s
     }
 
     /// A deleted song's own numbers go (lifetime totals stay), so a new file with the same name starts from zero.
@@ -513,6 +556,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private(set) var stats = ListenStats.load()
     /// Set after an import that skipped files (a format Pulse can't play, a failed copy); the library shows it once.
     var importNotice: String?
+    /// Set when a song's file couldn't be deleted: the song stays, and the screen in front says so.
+    var deleteNotice: String?
     private(set) var importProgress: ImportProgress?
     /// No saved song list yet: the folder is still being read, so an empty library isn't really empty.
     private(set) var libraryLoading = true
@@ -1128,11 +1173,20 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     }
 
     func delete(_ t: Track) {
+        // The file first: if iOS won't remove it, the song keeps its stats, favorite and lyrics (it used to lose them and
+        // then come back at the next reload). A file that's already gone counts as deleted.
+        do {
+            try FileManager.default.removeItem(at: t.url)
+        } catch {
+            if FileManager.default.fileExists(atPath: t.url.path) {
+                deleteNotice = "“\(t.title)” is still in your library. Try again in a moment."
+                return
+            }
+        }
         let wasCurrent = current?.url == t.url, wasPlaying = isPlaying
         // Its last stretch counts in the totals now, before its own numbers go below: counted later (when the next song
         // starts) it brought them back, so the deleted song stayed in the stats and a new file with its name inherited them.
         if wasCurrent { logListening(); playingSince = nil }
-        try? FileManager.default.removeItem(at: t.url)
         Artwork.forget([t.url])
         // The list position moves to the song before it while the order still has it, so playing on goes to the song
         // after the deleted one (the whole library's order is the library itself: removing it first lost the spot).
@@ -1267,9 +1321,10 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         replan()
     }
 
+    /// Plays a queued song now. The ones above it stay queued and play after it (they used to be dropped).
     func playFromQueue(_ t: Track, at i: Int) {
         guard let j = queueIndex(of: t, near: i) else { return }
-        upNext.removeFirst(j + 1)
+        upNext.remove(at: j)
         // Won't open: carry on with whatever comes next.
         if !start(t) { next() }
     }
@@ -1328,15 +1383,17 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// `ready` is a gapless player that's already running the song.
     @discardableResult
     private func start(_ t: Track, autoplay: Bool = true, at position: TimeInterval = 0, ready: AVAudioPlayer? = nil) -> Bool {
-        if ready == nil {
-            discardPreload()
-            fadeAway(fadingOut)
-            fadingOut = nil
-        }
+        if ready == nil { discardPreload() }
         guard let a = ready ?? (try? AVAudioPlayer(contentsOf: t.url)) else {
             isPlaying = audio?.isPlaying ?? false
             updateNowPlaying()
+            // The current song plays on: line its next one up again, or it would end with a gap and no crossfade.
+            planGapless()
             return false
+        }
+        if ready == nil {
+            fadeAway(fadingOut)
+            fadingOut = nil
         }
         logListening()
         // A relaunch continues the same listen: keep the seconds already counted towards its play (no double count).
@@ -1712,6 +1769,23 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     /// Encodes and writes the stats off the main thread (a big library makes this JSON large), on the same serial queue
     /// as queue.json, so saves land in order and saveState's flush also waits for the last one.
     private func saveStats() { statsWriter.submit(stats) }
+
+    /// Listening Stats → Backup → Import: adds the file's numbers to these, or swaps these for them.
+    func importStats(_ s: ListenStats, merge: Bool) {
+        logListening()
+        if merge {
+            stats.merge(s)
+        } else {
+            ListenStats.allowSaving()
+            stats = s
+            // The playing song starts its play threshold again instead of adding a play onto the imported numbers.
+            listenedThisSong = 0
+            resumedListening = nil
+            UserDefaults.standard.removeObject(forKey: "listenedSeconds")
+            UserDefaults.standard.removeObject(forKey: "listenedSong")
+        }
+        saveStats()
+    }
 
     func resetStats() {
         ListenStats.forgetSaved()

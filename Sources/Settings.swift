@@ -134,8 +134,6 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Backup
-
 // MARK: - Building blocks
 
 /// A bold heading over a card or a row of tiles, with optional small print under it.

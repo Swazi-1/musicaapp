@@ -601,7 +601,8 @@ struct DeleteConfirm: ViewModifier {
     }
 }
 
-/// Files an import had to skip, so nothing disappears without a word. Shown by whichever screen is in front.
+/// Files an import had to skip and songs that couldn't be deleted, so nothing goes wrong without a word.
+/// Shown by whichever screen is in front.
 struct ImportAlert: ViewModifier {
     @Environment(Player.self) private var player
     let active: Bool
@@ -612,6 +613,12 @@ struct ImportAlert: ViewModifier {
             Button("OK", role: .cancel) {}
         } message: {
             Text(player.importNotice ?? "")
+        }
+        .alert("Couldn't Delete Song", isPresented: Binding(get: { active && player.deleteNotice != nil },
+                                                            set: { if !$0 { player.deleteNotice = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(player.deleteNotice ?? "")
         }
     }
 }

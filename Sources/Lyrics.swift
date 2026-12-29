@@ -77,9 +77,11 @@ struct Lyrics: Sendable {
     private typealias Parsed = (time: TimeInterval, text: String, words: [LyricLine.Word]?, end: TimeInterval?)
 
     /// "[01:02.34]Text" lines. Several stamps on one line repeat it; tags like [ar:…] are skipped.
+    /// "[offset:500]" moves every line: in milliseconds, plus = the lyrics come earlier.
     /// Word stamps ("<01:02.61>word", enhanced LRC) become the line's karaoke timing.
     private static func parse(_ lrc: String) -> [Parsed] {
         var out: [Parsed] = []
+        var offset: TimeInterval = 0
         for raw in lrc.split(whereSeparator: \.isNewline) {
             var rest = raw[...]
             var times: [TimeInterval] = []
@@ -88,7 +90,12 @@ struct Lyrics: Sendable {
                 times.append(t)
                 rest = rest[rest.index(after: close)...]
             }
-            guard !times.isEmpty else { continue }
+            guard !times.isEmpty else {
+                if let m = rest.firstMatch(of: #/^\s*\[offset:\s*([+-]?\d{1,7})\s*\]/#.ignoresCase()) {
+                    offset = (Double(m.output.1) ?? 0) / 1000
+                }
+                continue
+            }
             let (text, words, end) = rest.contains("<") ? wordTimed(String(rest), lineStart: times[0])
                                                         : (rest.trimmingCharacters(in: .whitespaces), nil, nil)
             for t in times {
@@ -99,7 +106,14 @@ struct Lyrics: Sendable {
                             end: end.map { $0 + shift }))
             }
         }
-        return out.sorted { $0.time < $1.time }
+        out.sort { $0.time < $1.time }
+        guard offset != 0 else { return out }
+        // Never below 0: the first line can't start before the song does.
+        let moved = { (t: TimeInterval) -> TimeInterval in max(0, t - offset) }
+        return out.map { p in
+            (time: moved(p.time), text: p.text,
+             words: p.words?.map { LyricLine.Word(time: moved($0.time), text: $0.text) }, end: p.end.map(moved))
+        }
     }
 
     /// Splits "<00:12.00>I'm <00:12.40>on <00:12.70>my <00:13.10>way <00:13.80>" into timed words.

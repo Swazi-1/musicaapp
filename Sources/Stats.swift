@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Listening stats
 
@@ -76,13 +77,24 @@ struct StatsView: View {
 
     var body: some View {
         let s = player.stats
-        Group {
-            if s.seconds < 1 {
-                ContentUnavailableView("No Listening Yet", systemImage: "chart.bar.fill",
-                                       description: Text("Play some music and your stats show up here."))
-            } else {
-                ScrollView { content(s) }
+        let empty = s.seconds < 1
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                if empty {
+                    ContentUnavailableView("No Listening Yet", systemImage: "chart.bar.fill",
+                                           description: Text("Play some music and your stats show up here."))
+                        .padding(.vertical, 60)
+                } else {
+                    content(s)
+                }
+                // Also without any listening yet: a new iPhone is when a backup is needed. Outside the if, so a file
+                // waiting to be imported stays when the first song starts counting.
+                StatsBackup(empty: empty)
+                if !empty { resetButton }
             }
+            .padding(.horizontal, 18)
+            .padding(.top, 6)
+            .padding(.bottom, 30)
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("Listening Stats")
@@ -154,27 +166,26 @@ struct StatsView: View {
                     TrophiesCard(stats: s)
                 }
             }
-
-            Button { confirmReset = true } label: {
-                Text("Reset Listening Stats")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 15)
-                    .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
-                    .contentShape(.rect(cornerRadius: 22))
-            }
-            .buttonStyle(CardPressStyle())
-            // Pops up from the button itself, not the middle of the screen.
-            .confirmationDialog("Reset Listening Stats?", isPresented: $confirmReset, titleVisibility: .visible) {
-                Button("Reset Stats", role: .destructive) { player.resetStats(); Haptic.warning() }
-            } message: {
-                Text("Your listening time, plays and top lists start over from zero.")
-            }
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 6)
-        .padding(.bottom, 30)
+    }
+
+    private var resetButton: some View {
+        Button { confirmReset = true } label: {
+            Text("Reset Listening Stats")
+                .font(.body.weight(.medium))
+                .foregroundStyle(.red)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 15)
+                .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
+                .contentShape(.rect(cornerRadius: 22))
+        }
+        .buttonStyle(CardPressStyle())
+        // Pops up from the button itself, not the middle of the screen.
+        .confirmationDialog("Reset Listening Stats?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Reset Stats", role: .destructive) { player.resetStats(); Haptic.warning() }
+        } message: {
+            Text("Your listening time, plays and top lists start over from zero.")
+        }
     }
 
     /// "3h 15m" for the big number: rounded like time(), so it matches Daily Average and Best Day
@@ -217,6 +228,197 @@ struct StatsView: View {
             d = cal.date(byAdding: .day, value: -1, to: d) ?? d
         }
         return n
+    }
+}
+
+// MARK: - Backup
+
+/// The exported stats file.
+struct StatsDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+    init(data: Data) { self.data = data }
+    init(configuration: ReadConfiguration) throws { data = configuration.file.regularFileContents ?? Data() }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+}
+
+/// Bottom of Listening Stats, right above Reset: saves the stats as a file and brings them back.
+private struct StatsBackup: View {
+    @Environment(Player.self) private var player
+    /// Nothing listened to yet: there's nothing to export, only to bring back.
+    let empty: Bool
+    @State private var exporting = false
+    @State private var exportDoc: StatsDocument?
+    @State private var importing = false
+    @State private var reading = false
+    @State private var pending: ListenStats?
+    @State private var problem: String?
+
+    var body: some View {
+        SettingsGroup("Backup", footer: "Export saves your stats as a file. Import brings them back, on this iPhone or a new one.") {
+            HStack(spacing: 12) {
+                if !empty {
+                    Button(action: export) {
+                        ActionTile(icon: "square.and.arrow.up", title: "Export Stats", subtitle: "Save a backup file")
+                    }
+                    .buttonStyle(CardPressStyle())
+                    .fileExporter(isPresented: $exporting, document: exportDoc, contentType: .json,
+                                  defaultFilename: "Pulse Listening Stats \(Date.now.formatted(.iso8601.year().month().day()))") { r in
+                        exportDoc = nil
+                        switch r {
+                        case .success: Haptic.success()
+                        case .failure: problem = "The backup couldn't be saved. Try another folder."
+                        }
+                    }
+                }
+                Button { problem = nil; importing = true } label: {
+                    ActionTile(icon: "square.and.arrow.down", title: "Import Stats",
+                               subtitle: empty ? "From a backup file" : "Add to or replace yours")
+                }
+                .buttonStyle(CardPressStyle())
+                .fileImporter(isPresented: $importing, allowedContentTypes: [.json, .plainText]) { r in
+                    if case .success(let url) = r { read(url) }
+                }
+            }
+            // The review stays right under the buttons, so it can't get lost while the file picker closes.
+            if reading {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Reading file…").font(.footnote).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 4)
+            } else if let pending {
+                ImportReview(stats: pending, empty: empty,
+                             add: { finish(pending, merge: true) },
+                             replace: { finish(pending, merge: false) },
+                             cancel: { self.pending = nil })
+            } else if let problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 4)
+            }
+        }
+        .animation(.smooth, value: pending == nil)
+    }
+
+    private func export() {
+        problem = nil
+        // The song that's playing right now counts too.
+        player.logListening()
+        guard let data = player.stats.exported() else {
+            problem = "The backup couldn't be made."
+            return
+        }
+        exportDoc = StatsDocument(data: data)
+        exporting = true
+    }
+
+    private func read(_ url: URL) {
+        pending = nil
+        reading = true
+        Task {
+            // The file can be in iCloud: read and parse it off the main thread.
+            let parsed = await Task.detached(priority: .userInitiated) { () -> ListenStats? in
+                let ok = url.startAccessingSecurityScopedResource()
+                defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return ListenStats.imported(from: data)
+            }.value
+            reading = false
+            pending = parsed
+            if parsed == nil { problem = "That file isn't a Listening Stats backup." }
+        }
+    }
+
+    private func finish(_ s: ListenStats, merge: Bool) {
+        player.importStats(s, merge: merge)
+        pending = nil
+        Haptic.success()
+    }
+}
+
+struct ActionTile: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Color.pulse)
+                .frame(width: 40, height: 40)
+                .background(Color.pulse.opacity(0.15), in: .circle)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(Color.primary)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
+        .contentShape(.rect(cornerRadius: 20))
+    }
+}
+
+/// What's in the picked file, before anything changes.
+private struct ImportReview: View {
+    @Environment(Player.self) private var player
+    let stats: ListenStats
+    let empty: Bool
+    let add: () -> Void
+    let replace: () -> Void
+    let cancel: () -> Void
+    @State private var confirmReplace = false
+
+    /// A backup of these same stats (same start date): Add would count everything twice.
+    private var sameStats: Bool { !empty && abs(stats.since.timeIntervalSince(player.stats.since)) < 1 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                IconTile(systemImage: "arrow.down.doc.fill", colors: [.green, .teal])
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Ready to Import")
+                    Text("\(StatsView.time(stats.seconds)) of listening · \(stats.plays == 1 ? "1 play" : "\(stats.plays) plays")")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    if sameStats {
+                        Text("A backup of your current stats: adding it would count everything twice.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 10) {
+                Button("Cancel", action: cancel)
+                    .buttonStyle(.bordered)
+                    .tint(.secondary)
+                Spacer(minLength: 0)
+                if empty {
+                    Button("Import", action: replace)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.pulse)
+                } else {
+                    Button("Replace") { confirmReplace = true }
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        .confirmationDialog("Replace your listening stats?", isPresented: $confirmReplace, titleVisibility: .visible) {
+                            Button("Replace", role: .destructive, action: replace)
+                        } message: {
+                            Text("Your current stats are swapped for this file's. This can't be undone.")
+                        }
+                    Button("Add", action: add)
+                        .disabled(sameStats)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.pulse)
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 22, style: .continuous))
     }
 }
 
